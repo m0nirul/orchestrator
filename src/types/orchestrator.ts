@@ -1,61 +1,119 @@
-import { CloudProvider, CloudResource } from './cloud';
+import { CloudProvider, ResourceMetrics } from './cloud';
 
-export interface OrchestrationPlan {
+/**
+ * Configuration for multi-cloud deployment
+ */
+export interface DeploymentConfig {
   id: string;
   name: string;
-  description?: string;
+  image: string;
+  replicas: number;
+  resources: {
+    cpu: string;
+    memory: string;
+    storage?: string;
+  };
   providers: CloudProvider[];
-  resources: ResourceAllocation[];
-  estimatedCost: CostEstimate;
+  autoScaling?: {
+    enabled: boolean;
+    minReplicas: number;
+    maxReplicas: number;
+    targetCPUUtilization: number;
+  };
+  costOptimization?: {
+    enabled: boolean;
+    maxMonthlyCost?: number;
+    preferredProviders?: CloudProvider[];
+  };
+}
+
+/**
+ * Status of a deployment across multiple providers
+ */
+export interface DeploymentStatus {
+  id: string;
+  status: 'pending' | 'deploying' | 'running' | 'scaling' | 'failed';
+  providers: Array<{
+    provider: CloudProvider;
+    status: 'pending' | 'running' | 'failed';
+    replicas: number;
+    region?: string;
+    lastUpdated: Date;
+  }>;
+  totalReplicas: number;
+  healthScore: number;
   createdAt: Date;
+  updatedAt: Date;
 }
 
-export interface ResourceAllocation {
+/**
+ * ML-based scaling prediction
+ */
+export interface ScalingPrediction {
+  recommendedReplicas: number;
+  confidence: number; // 0-1 scale
+  reasoning: string;
+  predictedLoadIncrease?: number;
+  timeToScale?: number; // minutes
+}
+
+/**
+ * Cost analysis results
+ */
+export interface CostAnalysis {
+  currentDailyCost: number;
+  projectedMonthlyCost: number;
+  potentialSavings: number;
+  recommendations: string[];
+  costBreakdown?: {
+    compute: number;
+    storage: number;
+    network: number;
+  };
+}
+
+/**
+ * Resource cost tracking
+ */
+export interface ResourceCost {
+  deploymentId: string;
   provider: CloudProvider;
-  region: string;
-  resources: CloudResource[];
-  allocation: AllocationStrategy;
-}
-
-export enum AllocationStrategy {
-  COST_OPTIMIZED = 'cost_optimized',
-  PERFORMANCE_OPTIMIZED = 'performance_optimized',
-  BALANCED = 'balanced',
-  CUSTOM = 'custom'
-}
-
-export interface CostEstimate {
-  totalMonthlyCost: number;
-  costByProvider: Record<CloudProvider, number>;
-  costByResource: Record<string, number>;
-  currency: string;
-  confidence: number;
-}
-
-export interface MetricData {
+  hourlyCost: number;
+  dailyCost: number;
+  monthlyCost: number;
   timestamp: Date;
-  resourceId: string;
-  cpuUtilization: number;
-  memoryUtilization: number;
-  networkIn: number;
-  networkOut: number;
-  requestsPerSecond?: number;
-  responseTime?: number;
+  instanceType?: string;
+  region?: string;
 }
 
-export interface ScalingRecommendation {
-  resourceId: string;
-  currentCapacity: number;
-  recommendedCapacity: number;
+/**
+ * Auto-scaling event
+ */
+export interface ScalingEvent {
+  deploymentId: string;
+  timestamp: Date;
+  trigger: 'cpu' | 'memory' | 'traffic' | 'prediction' | 'manual';
+  action: 'scale-up' | 'scale-down';
+  fromReplicas: number;
+  toReplicas: number;
+  provider: CloudProvider;
   reason: string;
-  confidence: number;
-  estimatedSavings?: number;
-  priority: RecommendationPriority;
 }
 
-export enum RecommendationPriority {
-  LOW = 'low',
-  MEDIUM = 'medium',
-  HIGH = 'high',
-  CRITICAL = 'critical'
+/**
+ * Orchestrator configuration
+ */
+export interface OrchestratorConfig {
+  providers: CloudProvider[];
+  defaultRegions: Partial<Record<CloudProvider, string[]>>;
+  scalingStrategy: 'aggressive' | 'conservative' | 'ml-driven';
+  costOptimization: {
+    enabled: boolean;
+    checkInterval: number; // minutes
+    maxCostIncrease: number; // percentage
+  };
+  monitoring: {
+    metricsInterval: number; // seconds
+    retentionDays: number;
+  };
 }
