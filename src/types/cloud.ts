@@ -1,61 +1,53 @@
-export enum CloudProvider {
-  AWS = 'aws',
-  AZURE = 'azure',
-  GCP = 'gcp'
-}
+export type CloudProviderType = 'aws' | 'azure' | 'gcp';
 
 export interface CloudCredentials {
-  provider: CloudProvider;
+  // AWS credentials
   accessKeyId?: string;
   secretAccessKey?: string;
-  subscriptionId?: string;
-  tenantId?: string;
+  sessionToken?: string;
+  
+  // Azure credentials
   clientId?: string;
   clientSecret?: string;
+  tenantId?: string;
+  subscriptionId?: string;
+  
+  // GCP credentials
   projectId?: string;
-  keyFile?: string;
+  keyFilename?: string;
+  clientEmail?: string;
+  privateKey?: string;
 }
 
-export interface CloudResource {
-  id: string;
-  name: string;
-  type: string;
-  provider: CloudProvider;
+export interface CloudConfig {
+  provider: CloudProviderType;
   region: string;
-  status: ResourceStatus;
-  metadata: Record<string, any>;
-  createdAt: Date;
-  updatedAt: Date;
+  credentials: CloudCredentials;
+  tags?: Record<string, string>;
 }
 
-export enum ResourceStatus {
-  CREATING = 'creating',
-  RUNNING = 'running',
-  STOPPED = 'stopped',
-  DELETING = 'deleting',
-  ERROR = 'error'
+export interface ResourceRequirements {
+  cpu: number;
+  memory: number; // in GB
+  storage: number; // in GB
+  instanceType: string;
+  networkBandwidth?: number; // in Mbps
 }
 
-export interface DeploymentConfig {
+export interface DeploymentMetadata {
   name: string;
-  provider: CloudProvider;
-  region: string;
-  resources: ResourceDefinition[];
-  scalingPolicy?: ScalingPolicy;
+  namespace?: string;
+  labels?: Record<string, string>;
+  annotations?: Record<string, string>;
 }
 
-export interface ResourceDefinition {
-  type: string;
-  name: string;
-  config: Record<string, any>;
-  dependencies?: string[];
-}
-
-export interface ScalingPolicy {
-  enabled: boolean;
-  minInstances: number;
-  maxInstances: number;
-  targetCpuUtilization: number;
-  targetMemoryUtilization: number;
-  predictiveScaling: boolean;
+export interface NetworkConfig {
+  vpc?: string;
+  subnet?: string;
+  securityGroups?: string[];
+  publicIp?: boolean;
+  loadBalancer?: {
+    enabled: boolean;
+    type?: 'application' | 'network';
+  };
 }
