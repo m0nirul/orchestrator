@@ -1,27 +1,33 @@
-export enum CloudProviderType {
+export enum CloudProvider {
   AWS = 'aws',
   AZURE = 'azure',
   GCP = 'gcp'
 }
 
 export enum ResourceType {
-  COMPUTE_INSTANCE = 'compute_instance',
-  CONTAINER = 'container',
-  FUNCTION = 'function',
-  DATABASE = 'database',
+  COMPUTE = 'compute',
   STORAGE = 'storage',
-  LOAD_BALANCER = 'load_balancer',
   NETWORK = 'network',
-  SECURITY_GROUP = 'security_group'
+  DATABASE = 'database',
+  LOAD_BALANCER = 'load_balancer',
+  CONTAINER = 'container'
 }
 
 export enum ResourceStatus {
-  RUNNING = 'running',
-  STOPPED = 'stopped',
   PENDING = 'pending',
+  PROVISIONING = 'provisioning',
+  RUNNING = 'running',
+  STOPPING = 'stopping',
+  STOPPED = 'stopped',
+  TERMINATING = 'terminating',
   TERMINATED = 'terminated',
-  ERROR = 'error',
-  UNKNOWN = 'unknown'
+  ERROR = 'error'
+}
+
+export interface ResourceDependency {
+  id: string;
+  type: ResourceType;
+  required: boolean;
 }
 
 export interface CloudResource {
@@ -31,10 +37,11 @@ export interface CloudResource {
   provider: string;
   region: string;
   status: ResourceStatus;
+  configuration: Record<string, any>;
   tags: Record<string, string>;
-  metadata: Record<string, any>;
-  createdAt: Date;
-  lastSeen?: Date;
+  dependencies?: ResourceDependency[];
+  createdAt?: Date;
+  updatedAt?: Date;
   cost?: {
     hourly: number;
     monthly: number;
@@ -43,41 +50,42 @@ export interface CloudResource {
 }
 
 export interface CloudCredentials {
-  accessKeyId?: string;
-  secretAccessKey?: string;
+  accessKey?: string;
+  secretKey?: string;
   subscriptionId?: string;
+  tenantId?: string;
   clientId?: string;
   clientSecret?: string;
-  tenantId?: string;
   projectId?: string;
   keyFile?: string;
-  [key: string]: any;
-}
-
-export interface CloudProvider {
-  name: string;
-  type: CloudProviderType;
-  region: string;
-  credentials: CloudCredentials;
-  isHealthy(): Promise<boolean>;
-  listResources(options: ListResourcesOptions): Promise<CloudResource[]>;
-  getResource(resourceId: string): Promise<CloudResource | null>;
-  createResource(config: CreateResourceConfig): Promise<CloudResource>;
-  deleteResource(resourceId: string): Promise<boolean>;
-  getAvailableRegions(): Promise<string[]>;
-}
-
-export interface ListResourcesOptions {
-  type?: ResourceType;
   region?: string;
-  tags?: Record<string, string>;
-  includeTerminated?: boolean;
 }
 
-export interface CreateResourceConfig {
-  type: ResourceType;
+export interface CloudRegion {
+  id: string;
   name: string;
-  region: string;
-  configuration: Record<string, any>;
-  tags?: Record<string, string>;
+  location: string;
+  available: boolean;
+  zones: string[];
+}
+
+export interface ScalingMetrics {
+  cpu: number;
+  memory: number;
+  network: number;
+  requests: number;
+  responseTime: number;
+  timestamp: Date;
+}
+
+export interface CostMetrics {
+  provider: string;
+  service: string;
+  cost: number;
+  currency: string;
+  period: {
+    start: Date;
+    end: Date;
+  };
+  breakdown: Record<string, number>;
 }

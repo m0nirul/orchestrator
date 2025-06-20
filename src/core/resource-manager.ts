@@ -1,212 +1,279 @@
-import { CloudProvider, CloudResource, ResourceType, ResourceStatus } from '../types/cloud';
-import { ProviderManager } from './provider-manager';
 import { Logger } from '../utils/logger';
+import { CloudResource, ResourceType, ResourceStatus } from '../types/cloud';
+import { DeploymentConfig } from '../types/orchestrator';
+import { ICloudProvider } from '../interfaces/providers';
 
-interface ResourceInventory {
-  resources: Map<string, CloudResource>;
-  lastUpdated: Date;
-  providerCounts: Map<string, number>;
+interface ResourceConflict {
+  resourceId: string;
+  conflictType: 'name' | 'network' | 'dependency';
+  providers: string[];
+  severity: 'low' | 'medium' | 'high';
 }
 
-interface DiscoveryOptions {
-  providers?: string[];
-  resourceTypes?: ResourceType[];
-  regions?: string[];
-  includeTerminated?: boolean;
+interface AllocationResult {
+  success: boolean;
+  allocatedResources: CloudResource[];
+  conflicts: ResourceConflict[];
+  recommendations: string[];
 }
 
 export class ResourceManager {
-  private inventory: ResourceInventory;
-  private providerManager: ProviderManager;
   private logger: Logger;
-  private discoveryInterval?: NodeJS.Timeout;
+  private allocatedResources: Map<string, CloudResource> = new Map();
+  private providerResources: Map<string, Set<string>> = new Map();
 
-  constructor(providerManager: ProviderManager) {
-    this.providerManager = providerManager;
+  constructor() {
     this.logger = new Logger('ResourceManager');
-    this.inventory = {
-      resources: new Map(),
-      lastUpdated: new Date(),
-      providerCounts: new Map()
-    };
   }
 
-  async discoverResources(options: DiscoveryOptions = {}): Promise<CloudResource[]> {
-    this.logger.info('Starting resource discovery', options);
-    const discoveredResources: CloudResource[] = [];
-    const providers = await this.providerManager.getProviders(options.providers);
+  async allocateResources(
+    config: DeploymentConfig,
+    providers: Map<string, ICloudProvider>
+  ): Promise<AllocationResult> {
+    this.logger.info('Starting resource allocation', { configId: config.id });
+    
+    const conflicts: ResourceConflict[] = [];
+    const allocatedResources: CloudResource[] = [];
+    const recommendations: string[] = [];
 
-    for (const provider of providers) {
-      try {
-        const resources = await this.discoverProviderResources(provider, options);
-        discoveredResources.push(...resources);
-        this.logger.info(`Discovered ${resources.length} resources from ${provider.name}`);
-      } catch (error) {
-        this.logger.error(`Failed to discover resources from ${provider.name}:`, error);
+    try {
+      // Pre-allocation conflict detection
+      const potentialConflicts = await this.detectPotentialConflicts(config, providers);
+      conflicts.push(...potentialConflicts);
+
+      // Resolve naming conflicts
+      const resolvedConfig = await this.resolveNamingConflicts(config, conflicts);
+      
+      // Allocate resources with conflict resolution
+      for (const resource of resolvedConfig.resources) {
+        try {
+          const provider = providers.get(resource.provider);
+          if (!provider) {
+            throw new Error(`Provider ${resource.provider} not found`);
+          }
+
+          const allocatedResource = await this.allocateResource(resource, provider);
+          allocatedResources.push(allocatedResource);
+          
+          // Track allocation
+          this.allocatedResources.set(allocatedResource.id, allocatedResource);
+          
+          const providerSet = this.providerResources.get(resource.provider) || new Set();
+          providerSet.add(allocatedResource.id);
+          this.providerResources.set(resource.provider, providerSet);
+          
+        } catch (error) {
+          this.logger.error('Resource allocation failed', {
+            resourceId: resource.id,
+            error: error.message
+          });
+          
+          // Attempt conflict resolution
+          const resolution = await this.resolveAllocationConflict(resource, error);
+          if (resolution.success) {
+            allocatedResources.push(resolution.resource!);
+            recommendations.push(resolution.recommendation!);
+          } else {
+            conflicts.push({
+              resourceId: resource.id,
+              conflictType: 'dependency',
+              providers: [resource.provider],
+              severity: 'high'
+            });
+          }
+        }
+      }
+
+      // Validate cross-provider dependencies
+      const dependencyConflicts = await this.validateCrossProviderDependencies(
+        allocatedResources,
+        providers
+      );
+      conflicts.push(...dependencyConflicts);
+
+      const success = conflicts.filter(c => c.severity === 'high').length === 0;
+      
+      this.logger.info('Resource allocation completed', {
+        success,
+        allocatedCount: allocatedResources.length,
+        conflictCount: conflicts.length
+      });
+
+      return {
+        success,
+        allocatedResources,
+        conflicts,
+        recommendations
+      };
+      
+    } catch (error) {
+      this.logger.error('Resource allocation failed', { error: error.message });
+      return {
+        success: false,
+        allocatedResources: [],
+        conflicts: [{
+          resourceId: 'global',
+          conflictType: 'dependency',
+          providers: Array.from(providers.keys()),
+          severity: 'high'
+        }],
+        recommendations: ['Review deployment configuration and provider connectivity']
+      };
+    }
+  }
+
+  private async detectPotentialConflicts(
+    config: DeploymentConfig,
+    providers: Map<string, ICloudProvider>
+  ): Promise<ResourceConflict[]> {
+    const conflicts: ResourceConflict[] = [];
+    const resourceNames = new Map<string, string[]>();
+
+    // Check for naming conflicts across providers
+    for (const resource of config.resources) {
+      const names = resourceNames.get(resource.name) || [];
+      names.push(resource.provider);
+      resourceNames.set(resource.name, names);
+    }
+
+    for (const [name, providerList] of resourceNames) {
+      if (providerList.length > 1) {
+        conflicts.push({
+          resourceId: name,
+          conflictType: 'name',
+          providers: providerList,
+          severity: 'medium'
+        });
       }
     }
 
-    await this.updateInventory(discoveredResources);
-    return discoveredResources;
+    return conflicts;
   }
 
-  private async discoverProviderResources(
-    provider: CloudProvider,
-    options: DiscoveryOptions
-  ): Promise<CloudResource[]> {
-    const resources: CloudResource[] = [];
-    const resourceTypes = options.resourceTypes || Object.values(ResourceType);
-    const regions = options.regions || await provider.getAvailableRegions();
+  private async resolveNamingConflicts(
+    config: DeploymentConfig,
+    conflicts: ResourceConflict[]
+  ): Promise<DeploymentConfig> {
+    const resolvedConfig = { ...config };
+    const nameConflicts = conflicts.filter(c => c.conflictType === 'name');
 
-    for (const region of regions) {
-      for (const resourceType of resourceTypes) {
-        try {
-          const regionResources = await provider.listResources({
-            type: resourceType,
-            region,
-            includeTerminated: options.includeTerminated || false
+    for (const conflict of nameConflicts) {
+      const conflictedResources = resolvedConfig.resources.filter(
+        r => r.name === conflict.resourceId
+      );
+
+      conflictedResources.forEach((resource, index) => {
+        if (index > 0) {
+          resource.name = `${resource.name}-${resource.provider.toLowerCase()}`;
+        }
+      });
+    }
+
+    return resolvedConfig;
+  }
+
+  private async allocateResource(
+    resource: CloudResource,
+    provider: ICloudProvider
+  ): Promise<CloudResource> {
+    // Validate resource compatibility
+    if (!await provider.validateResource(resource)) {
+      throw new Error(`Resource ${resource.id} is not compatible with ${provider.getProviderName()}`);
+    }
+
+    // Create resource with provider-specific configurations
+    const allocatedResource = await provider.createResource(resource);
+    
+    // Set initial status
+    allocatedResource.status = ResourceStatus.PROVISIONING;
+    allocatedResource.createdAt = new Date();
+    
+    return allocatedResource;
+  }
+
+  private async resolveAllocationConflict(
+    resource: CloudResource,
+    error: any
+  ): Promise<{ success: boolean; resource?: CloudResource; recommendation?: string }> {
+    // Attempt automatic conflict resolution
+    if (error.message.includes('already exists')) {
+      // Try with modified name
+      const modifiedResource = {
+        ...resource,
+        name: `${resource.name}-${Date.now()}`
+      };
+      
+      return {
+        success: true,
+        resource: modifiedResource,
+        recommendation: `Renamed resource to avoid naming conflict: ${modifiedResource.name}`
+      };
+    }
+
+    if (error.message.includes('quota exceeded')) {
+      return {
+        success: false,
+        recommendation: `Consider using a different region or provider for ${resource.type}`
+      };
+    }
+
+    return { success: false };
+  }
+
+  private async validateCrossProviderDependencies(
+    resources: CloudResource[],
+    providers: Map<string, ICloudProvider>
+  ): Promise<ResourceConflict[]> {
+    const conflicts: ResourceConflict[] = [];
+    
+    // Check for network connectivity issues
+    const networkResources = resources.filter(r => r.type === ResourceType.NETWORK);
+    const computeResources = resources.filter(r => r.type === ResourceType.COMPUTE);
+    
+    for (const compute of computeResources) {
+      const requiredNetwork = compute.dependencies?.find(d => d.type === ResourceType.NETWORK);
+      if (requiredNetwork) {
+        const network = networkResources.find(n => n.id === requiredNetwork.id);
+        if (network && network.provider !== compute.provider) {
+          conflicts.push({
+            resourceId: compute.id,
+            conflictType: 'network',
+            providers: [compute.provider, network.provider],
+            severity: 'high'
           });
-          resources.push(...regionResources);
-        } catch (error) {
-          this.logger.warn(
-            `Failed to discover ${resourceType} in ${region} for ${provider.name}:`,
-            error
-          );
         }
       }
     }
-
-    return resources;
-  }
-
-  private async updateInventory(resources: CloudResource[]): Promise<void> {
-    const newInventory = new Map<string, CloudResource>();
-    const providerCounts = new Map<string, number>();
-
-    for (const resource of resources) {
-      newInventory.set(resource.id, resource);
-      
-      const providerName = resource.provider;
-      providerCounts.set(
-        providerName,
-        (providerCounts.get(providerName) || 0) + 1
-      );
-    }
-
-    // Merge with existing inventory for resources not rediscovered
-    for (const [id, existingResource] of this.inventory.resources) {
-      if (!newInventory.has(id)) {
-        // Mark as potentially stale if not found in recent discovery
-        const staleResource = {
-          ...existingResource,
-          status: ResourceStatus.UNKNOWN,
-          lastSeen: existingResource.lastSeen || new Date()
-        };
-        newInventory.set(id, staleResource);
-      }
-    }
-
-    this.inventory = {
-      resources: newInventory,
-      lastUpdated: new Date(),
-      providerCounts
-    };
-
-    this.logger.info(
-      `Updated inventory: ${newInventory.size} total resources across ${providerCounts.size} providers`
-    );
-  }
-
-  getResource(resourceId: string): CloudResource | undefined {
-    return this.inventory.resources.get(resourceId);
-  }
-
-  getResourcesByProvider(providerName: string): CloudResource[] {
-    return Array.from(this.inventory.resources.values())
-      .filter(resource => resource.provider === providerName);
-  }
-
-  getResourcesByType(type: ResourceType): CloudResource[] {
-    return Array.from(this.inventory.resources.values())
-      .filter(resource => resource.type === type);
-  }
-
-  getResourcesByStatus(status: ResourceStatus): CloudResource[] {
-    return Array.from(this.inventory.resources.values())
-      .filter(resource => resource.status === status);
-  }
-
-  getInventoryStats(): {
-    totalResources: number;
-    byProvider: Record<string, number>;
-    byType: Record<string, number>;
-    byStatus: Record<string, number>;
-    lastUpdated: Date;
-  } {
-    const byType: Record<string, number> = {};
-    const byStatus: Record<string, number> = {};
-
-    for (const resource of this.inventory.resources.values()) {
-      byType[resource.type] = (byType[resource.type] || 0) + 1;
-      byStatus[resource.status] = (byStatus[resource.status] || 0) + 1;
-    }
-
-    return {
-      totalResources: this.inventory.resources.size,
-      byProvider: Object.fromEntries(this.inventory.providerCounts),
-      byType,
-      byStatus,
-      lastUpdated: this.inventory.lastUpdated
-    };
-  }
-
-  startPeriodicDiscovery(intervalMinutes: number = 30): void {
-    if (this.discoveryInterval) {
-      this.stopPeriodicDiscovery();
-    }
-
-    this.logger.info(`Starting periodic resource discovery every ${intervalMinutes} minutes`);
     
-    this.discoveryInterval = setInterval(async () => {
-      try {
-        await this.discoverResources();
-      } catch (error) {
-        this.logger.error('Periodic resource discovery failed:', error);
-      }
-    }, intervalMinutes * 60 * 1000);
+    return conflicts;
   }
 
-  stopPeriodicDiscovery(): void {
-    if (this.discoveryInterval) {
-      clearInterval(this.discoveryInterval);
-      this.discoveryInterval = undefined;
-      this.logger.info('Stopped periodic resource discovery');
+  async deallocateResources(resourceIds: string[]): Promise<void> {
+    for (const resourceId of resourceIds) {
+      const resource = this.allocatedResources.get(resourceId);
+      if (resource) {
+        resource.status = ResourceStatus.TERMINATING;
+        this.allocatedResources.delete(resourceId);
+        
+        // Remove from provider tracking
+        const providerSet = this.providerResources.get(resource.provider);
+        if (providerSet) {
+          providerSet.delete(resourceId);
+        }
+      }
     }
+    
+    this.logger.info('Resources deallocated', { count: resourceIds.length });
   }
 
-  async refreshResource(resourceId: string): Promise<CloudResource | null> {
-    const resource = this.inventory.resources.get(resourceId);
-    if (!resource) {
-      this.logger.warn(`Resource ${resourceId} not found in inventory`);
-      return null;
-    }
+  getAllocatedResources(): CloudResource[] {
+    return Array.from(this.allocatedResources.values());
+  }
 
-    try {
-      const provider = await this.providerManager.getProvider(resource.provider);
-      if (!provider) {
-        throw new Error(`Provider ${resource.provider} not available`);
-      }
-
-      const refreshedResource = await provider.getResource(resourceId);
-      if (refreshedResource) {
-        this.inventory.resources.set(resourceId, refreshedResource);
-        this.logger.info(`Refreshed resource ${resourceId}`);
-      }
-      
-      return refreshedResource;
-    } catch (error) {
-      this.logger.error(`Failed to refresh resource ${resourceId}:`, error);
-      return null;
-    }
+  getResourcesByProvider(provider: string): CloudResource[] {
+    const resourceIds = this.providerResources.get(provider) || new Set();
+    return Array.from(resourceIds)
+      .map(id => this.allocatedResources.get(id))
+      .filter(resource => resource !== undefined) as CloudResource[];
   }
 }
