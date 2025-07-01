@@ -1,107 +1,211 @@
-import { CloudProvider, ProviderConfig } from '../types/cloud';
-import { ICloudProvider, IProviderManager } from '../interfaces/providers';
-import { DeploymentConstraints } from '../types/orchestrator';
+import { CloudProvider } from '../types/cloud';
+import { ICloudProvider, IMLEnabledProvider, ICostOptimizedProvider } from '../interfaces/providers';
+import { ProviderConfig } from '../types/orchestrator';
+import { Logger } from '../utils/logger';
 
-export class ProviderManager implements IProviderManager {
-  private providers: Map<CloudProvider, ICloudProvider> = new Map();
-  private providerConfigs: ProviderConfig[];
+/**
+ * Manages cloud provider instances and their lifecycle
+ */
+export class ProviderManager {
+  private providers: Map<string, ICloudProvider> = new Map();
+  private logger: Logger;
+  private initialized: boolean = false;
 
-  constructor(configs: ProviderConfig[]) {
-    this.providerConfigs = configs;
-    this.initializeProviders();
+  constructor() {
+    this.logger = new Logger('ProviderManager');
   }
 
-  private initializeProviders(): void {
-    for (const config of this.providerConfigs) {
-      // Provider implementations will be added in future commits
-      console.log(`Registering provider: ${config.type}`);
-    }
-  }
-
-  async selectOptimalProvider(
-    preferredProvider: CloudProvider,
-    constraints?: DeploymentConstraints
-  ): Promise<ICloudProvider> {
-    if (preferredProvider !== CloudProvider.AUTO) {
-      const provider = this.providers.get(preferredProvider);
-      if (!provider) {
-        throw new Error(`Provider ${preferredProvider} not available`);
-      }
-      return provider;
+  /**
+   * Initialize the provider manager
+   */
+  async initialize(): Promise<void> {
+    if (this.initialized) {
+      this.logger.warn('Provider manager already initialized');
+      return;
     }
 
-    // Auto-selection logic based on constraints
-    return this.selectByConstraints(constraints);
+    this.logger.info('Initializing provider manager');
+    this.initialized = true;
   }
 
-  private async selectByConstraints(
-    constraints?: DeploymentConstraints
-  ): Promise<ICloudProvider> {
-    const availableProviders = Array.from(this.providers.values());
+  /**
+   * Register a cloud provider
+   */
+  async registerProvider(provider: ICloudProvider): Promise<void> {
+    const providerId = `${provider.name}-${provider.region}`;
     
-    if (availableProviders.length === 0) {
-      throw new Error('No providers available');
+    if (this.providers.has(providerId)) {
+      throw new Error(`Provider ${providerId} already registered`);
     }
 
-    // Simple selection for now - will add ML-based optimization later
-    let selectedProvider = availableProviders[0];
-
-    if (constraints?.costOptimization) {
-      // Select provider with lowest cost for given requirements
-      selectedProvider = await this.selectLowestCostProvider(availableProviders, constraints);
+    try {
+      await provider.connect();
+      this.providers.set(providerId, provider);
+      this.logger.info(`Registered provider: ${providerId}`);
+    } catch (error) {
+      this.logger.error(`Failed to register provider ${providerId}:`, error);
+      throw error;
     }
-
-    if (constraints?.performanceRequirements) {
-      // Consider performance requirements
-      selectedProvider = await this.selectPerformanceOptimizedProvider(
-        availableProviders, 
-        constraints
-      );
-    }
-
-    return selectedProvider;
   }
 
-  private async selectLowestCostProvider(
-    providers: ICloudProvider[],
-    constraints: DeploymentConstraints
-  ): Promise<ICloudProvider> {
-    // Placeholder for cost optimization logic
-    return providers[0];
-  }
-
-  private async selectPerformanceOptimizedProvider(
-    providers: ICloudProvider[],
-    constraints: DeploymentConstraints
-  ): Promise<ICloudProvider> {
-    // Placeholder for performance optimization logic
-    return providers[0];
-  }
-
-  getProvider(type: CloudProvider): ICloudProvider {
-    const provider = this.providers.get(type);
+  /**
+   * Unregister a cloud provider
+   */
+  async unregisterProvider(providerId: string): Promise<void> {
+    const provider = this.providers.get(providerId);
+    
     if (!provider) {
-      throw new Error(`Provider ${type} not found`);
+      throw new Error(`Provider ${providerId} not found`);
     }
-    return provider;
+
+    try {
+      await provider.disconnect();
+      this.providers.delete(providerId);
+      this.logger.info(`Unregistered provider: ${providerId}`);
+    } catch (error) {
+      this.logger.error(`Failed to unregister provider ${providerId}:`, error);
+      throw error;
+    }
   }
 
-  listProviders(): CloudProvider[] {
-    return Array.from(this.providers.keys());
+  /**
+   * Get a specific provider instance
+   */
+  getProvider(providerId: string): ICloudProvider | undefined {
+    return this.providers.get(providerId);
   }
 
-  async healthCheck(): Promise<Map<CloudProvider, boolean>> {
-    const healthStatus = new Map<CloudProvider, boolean>();
+  /**
+   * Get provider by type and region
+   */
+  getProviderByTypeAndRegion(type: CloudProvider, region: string): ICloudProvider | undefined {
+    const providerId = `${type}-${region}`;
+    return this.providers.get(providerId);
+  }
+
+  /**
+   * Get all registered providers
+   */
+  getAllProviders(): ICloudProvider[] {
+    return Array.from(this.providers.values());
+  }
+
+  /**
+   * Get providers by type
+   */
+  getProvidersByType(type: CloudProvider): ICloudProvider[] {
+    return Array.from(this.providers.values())
+      .filter(provider => provider.name === type);
+  }
+
+  /**
+   * Get ML-enabled providers
+   */
+  getMLEnabledProviders(): IMLEnabledProvider[] {
+    return Array.from(this.providers.values())
+      .filter(this.isMLEnabledProvider)
+      .map(provider => provider as IMLEnabledProvider);
+  }
+
+  /**
+   * Get cost-optimized providers
+   */
+  getCostOptimizedProviders(): ICostOptimizedProvider[] {
+    return Array.from(this.providers.values())
+      .filter(this.isCostOptimizedProvider)
+      .map(provider => provider as ICostOptimizedProvider);
+  }
+
+  /**
+   * Check if all providers are healthy
+   */
+  async checkProvidersHealth(): Promise<Map<string, boolean>> {
+    const healthMap = new Map<string, boolean>();
     
-    for (const [type, provider] of this.providers) {
+    for (const [providerId, provider] of this.providers) {
       try {
-        await provider.validateCredentials();
-        healthStatus.set(type, true);
+        const isHealthy = provider.isConnected();
+        healthMap.set(providerId, isHealthy);
       } catch (error) {
-        healthStatus.set(type, false);
+        this.logger.error(`Health check failed for provider ${providerId}:`, error);
+        healthMap.set(providerId, false);
       }
     }
 
-    return healthStatus;
+    return healthMap;
   }
+
+  /**
+   * Get provider statistics
+   */
+  getProviderStats(): ProviderStats {
+    const totalProviders = this.providers.size;
+    const providersByType: Record<CloudProvider, number> = {
+      [CloudProvider.AWS]: 0,
+      [CloudProvider.AZURE]: 0,
+      [CloudProvider.GCP]: 0
+    };
+
+    for (const provider of this.providers.values()) {
+      providersByType[provider.name]++;
+    }
+
+    const mlEnabledCount = this.getMLEnabledProviders().length;
+    const costOptimizedCount = this.getCostOptimizedProviders().length;
+
+    return {
+      totalProviders,
+      providersByType,
+      mlEnabledCount,
+      costOptimizedCount,
+      registeredAt: new Date()
+    };
+  }
+
+  /**
+   * Shutdown all providers
+   */
+  async shutdown(): Promise<void> {
+    this.logger.info('Shutting down all providers');
+    
+    const shutdownPromises = Array.from(this.providers.entries()).map(
+      async ([providerId, provider]) => {
+        try {
+          await provider.disconnect();
+          this.logger.info(`Shut down provider: ${providerId}`);
+        } catch (error) {
+          this.logger.error(`Error shutting down provider ${providerId}:`, error);
+        }
+      }
+    );
+
+    await Promise.allSettled(shutdownPromises);
+    this.providers.clear();
+    this.initialized = false;
+  }
+
+  /**
+   * Type guard for ML-enabled providers
+   */
+  private isMLEnabledProvider(provider: ICloudProvider): provider is IMLEnabledProvider {
+    return 'predictOptimalScaling' in provider && 'getPerformanceBaseline' in provider;
+  }
+
+  /**
+   * Type guard for cost-optimized providers
+   */
+  private isCostOptimizedProvider(provider: ICloudProvider): provider is ICostOptimizedProvider {
+    return 'identifyUnderUtilizedResources' in provider && 'suggestCostOptimizations' in provider;
+  }
+}
+
+/**
+ * Provider statistics interface
+ */
+interface ProviderStats {
+  totalProviders: number;
+  providersByType: Record<CloudProvider, number>;
+  mlEnabledCount: number;
+  costOptimizedCount: number;
+  registeredAt: Date;
 }
