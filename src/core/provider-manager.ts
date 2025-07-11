@@ -1,211 +1,212 @@
-import { CloudProvider } from '../types/cloud';
-import { ICloudProvider, IMLEnabledProvider, ICostOptimizedProvider } from '../interfaces/providers';
-import { ProviderConfig } from '../types/orchestrator';
+import { CloudProvider, DeploymentConfig, DeploymentResult, ResourceInfo, ProviderMetrics, ValidationResult, CloudError } from '../interfaces/providers';
+import { ProviderType } from '../types/cloud';
 import { Logger } from '../utils/logger';
 
-/**
- * Manages cloud provider instances and their lifecycle
- */
-export class ProviderManager {
-  private providers: Map<string, ICloudProvider> = new Map();
-  private logger: Logger;
-  private initialized: boolean = false;
-
-  constructor() {
-    this.logger = new Logger('ProviderManager');
-  }
-
-  /**
-   * Initialize the provider manager
-   */
-  async initialize(): Promise<void> {
-    if (this.initialized) {
-      this.logger.warn('Provider manager already initialized');
-      return;
-    }
-
-    this.logger.info('Initializing provider manager');
-    this.initialized = true;
-  }
-
-  /**
-   * Register a cloud provider
-   */
-  async registerProvider(provider: ICloudProvider): Promise<void> {
-    const providerId = `${provider.name}-${provider.region}`;
-    
-    if (this.providers.has(providerId)) {
-      throw new Error(`Provider ${providerId} already registered`);
-    }
-
-    try {
-      await provider.connect();
-      this.providers.set(providerId, provider);
-      this.logger.info(`Registered provider: ${providerId}`);
-    } catch (error) {
-      this.logger.error(`Failed to register provider ${providerId}:`, error);
-      throw error;
-    }
-  }
-
-  /**
-   * Unregister a cloud provider
-   */
-  async unregisterProvider(providerId: string): Promise<void> {
-    const provider = this.providers.get(providerId);
-    
-    if (!provider) {
-      throw new Error(`Provider ${providerId} not found`);
-    }
-
-    try {
-      await provider.disconnect();
-      this.providers.delete(providerId);
-      this.logger.info(`Unregistered provider: ${providerId}`);
-    } catch (error) {
-      this.logger.error(`Failed to unregister provider ${providerId}:`, error);
-      throw error;
-    }
-  }
-
-  /**
-   * Get a specific provider instance
-   */
-  getProvider(providerId: string): ICloudProvider | undefined {
-    return this.providers.get(providerId);
-  }
-
-  /**
-   * Get provider by type and region
-   */
-  getProviderByTypeAndRegion(type: CloudProvider, region: string): ICloudProvider | undefined {
-    const providerId = `${type}-${region}`;
-    return this.providers.get(providerId);
-  }
-
-  /**
-   * Get all registered providers
-   */
-  getAllProviders(): ICloudProvider[] {
-    return Array.from(this.providers.values());
-  }
-
-  /**
-   * Get providers by type
-   */
-  getProvidersByType(type: CloudProvider): ICloudProvider[] {
-    return Array.from(this.providers.values())
-      .filter(provider => provider.name === type);
-  }
-
-  /**
-   * Get ML-enabled providers
-   */
-  getMLEnabledProviders(): IMLEnabledProvider[] {
-    return Array.from(this.providers.values())
-      .filter(this.isMLEnabledProvider)
-      .map(provider => provider as IMLEnabledProvider);
-  }
-
-  /**
-   * Get cost-optimized providers
-   */
-  getCostOptimizedProviders(): ICostOptimizedProvider[] {
-    return Array.from(this.providers.values())
-      .filter(this.isCostOptimizedProvider)
-      .map(provider => provider as ICostOptimizedProvider);
-  }
-
-  /**
-   * Check if all providers are healthy
-   */
-  async checkProvidersHealth(): Promise<Map<string, boolean>> {
-    const healthMap = new Map<string, boolean>();
-    
-    for (const [providerId, provider] of this.providers) {
-      try {
-        const isHealthy = provider.isConnected();
-        healthMap.set(providerId, isHealthy);
-      } catch (error) {
-        this.logger.error(`Health check failed for provider ${providerId}:`, error);
-        healthMap.set(providerId, false);
-      }
-    }
-
-    return healthMap;
-  }
-
-  /**
-   * Get provider statistics
-   */
-  getProviderStats(): ProviderStats {
-    const totalProviders = this.providers.size;
-    const providersByType: Record<CloudProvider, number> = {
-      [CloudProvider.AWS]: 0,
-      [CloudProvider.AZURE]: 0,
-      [CloudProvider.GCP]: 0
-    };
-
-    for (const provider of this.providers.values()) {
-      providersByType[provider.name]++;
-    }
-
-    const mlEnabledCount = this.getMLEnabledProviders().length;
-    const costOptimizedCount = this.getCostOptimizedProviders().length;
-
-    return {
-      totalProviders,
-      providersByType,
-      mlEnabledCount,
-      costOptimizedCount,
-      registeredAt: new Date()
-    };
-  }
-
-  /**
-   * Shutdown all providers
-   */
-  async shutdown(): Promise<void> {
-    this.logger.info('Shutting down all providers');
-    
-    const shutdownPromises = Array.from(this.providers.entries()).map(
-      async ([providerId, provider]) => {
-        try {
-          await provider.disconnect();
-          this.logger.info(`Shut down provider: ${providerId}`);
-        } catch (error) {
-          this.logger.error(`Error shutting down provider ${providerId}:`, error);
-        }
-      }
-    );
-
-    await Promise.allSettled(shutdownPromises);
-    this.providers.clear();
-    this.initialized = false;
-  }
-
-  /**
-   * Type guard for ML-enabled providers
-   */
-  private isMLEnabledProvider(provider: ICloudProvider): provider is IMLEnabledProvider {
-    return 'predictOptimalScaling' in provider && 'getPerformanceBaseline' in provider;
-  }
-
-  /**
-   * Type guard for cost-optimized providers
-   */
-  private isCostOptimizedProvider(provider: ICloudProvider): provider is ICostOptimizedProvider {
-    return 'identifyUnderUtilizedResources' in provider && 'suggestCostOptimizations' in provider;
-  }
+export interface ProviderInstance {
+  provider: CloudProvider;
+  initialized: boolean;
+  lastHealthCheck: Date;
+  healthStatus: 'healthy' | 'degraded' | 'unhealthy';
+  errorCount: number;
 }
 
-/**
- * Provider statistics interface
- */
-interface ProviderStats {
-  totalProviders: number;
-  providersByType: Record<CloudProvider, number>;
-  mlEnabledCount: number;
-  costOptimizedCount: number;
-  registeredAt: Date;
+export class ProviderManager {
+  private providers = new Map<ProviderType, ProviderInstance>();
+  private logger = new Logger('ProviderManager');
+  private healthCheckInterval: NodeJS.Timeout | null = null;
+
+  constructor() {
+    this.startHealthChecks();
+  }
+
+  public registerProvider(type: ProviderType, provider: CloudProvider): void {
+    this.logger.info(`Registering provider: ${type}`);
+    
+    this.providers.set(type, {
+      provider,
+      initialized: false,
+      lastHealthCheck: new Date(),
+      healthStatus: 'unhealthy',
+      errorCount: 0
+    });
+  }
+
+  public async initializeProvider(type: ProviderType, credentials: any): Promise<void> {
+    const instance = this.providers.get(type);
+    if (!instance) {
+      throw new Error(`Provider ${type} not registered`);
+    }
+
+    try {
+      await instance.provider.initialize(credentials);
+      const isValid = await instance.provider.validateCredentials();
+      
+      if (!isValid) {
+        throw new Error('Invalid credentials provided');
+      }
+
+      instance.initialized = true;
+      instance.healthStatus = 'healthy';
+      instance.errorCount = 0;
+      
+      this.logger.info(`Provider ${type} initialized successfully`);
+    } catch (error) {
+      instance.errorCount++;
+      instance.healthStatus = 'unhealthy';
+      this.logger.error(`Failed to initialize provider ${type}:`, error);
+      throw error;
+    }
+  }
+
+  public async deploy(type: ProviderType, config: DeploymentConfig): Promise<DeploymentResult> {
+    const instance = await this.getHealthyProvider(type);
+    
+    try {
+      // Validate configuration first
+      const validation = await instance.provider.validateConfig(config);
+      if (!validation.valid) {
+        const errors: CloudError[] = validation.errors.map(err => ({
+          code: err.code,
+          message: err.message,
+          resource: err.field,
+          severity: 'high' as const,
+          timestamp: new Date(),
+          recoverable: false
+        }));
+        
+        return {
+          success: false,
+          deploymentId: '',
+          resources: [],
+          errors
+        };
+      }
+
+      const result = await instance.provider.deploy(config);
+      
+      if (result.success) {
+        this.logger.info(`Deployment successful on ${type}:`, result.deploymentId);
+        instance.errorCount = Math.max(0, instance.errorCount - 1);
+      } else {
+        instance.errorCount++;
+        this.logger.error(`Deployment failed on ${type}:`, result.errors);
+      }
+      
+      return result;
+    } catch (error) {
+      instance.errorCount++;
+      this.updateHealthStatus(instance);
+      
+      this.logger.error(`Deployment error on ${type}:`, error);
+      throw error;
+    }
+  }
+
+  public async getResources(type: ProviderType, deploymentId?: string): Promise<ResourceInfo[]> {
+    const instance = await this.getHealthyProvider(type);
+    
+    try {
+      return await instance.provider.getResources(deploymentId);
+    } catch (error) {
+      instance.errorCount++;
+      this.updateHealthStatus(instance);
+      throw error;
+    }
+  }
+
+  public async getProviderMetrics(type: ProviderType): Promise<ProviderMetrics> {
+    const instance = await this.getHealthyProvider(type);
+    
+    try {
+      return await instance.provider.getMetrics();
+    } catch (error) {
+      instance.errorCount++;
+      this.updateHealthStatus(instance);
+      throw error;
+    }
+  }
+
+  public getProviderHealth(type: ProviderType): { status: string; errorCount: number; lastCheck: Date } | null {
+    const instance = this.providers.get(type);
+    if (!instance) return null;
+    
+    return {
+      status: instance.healthStatus,
+      errorCount: instance.errorCount,
+      lastCheck: instance.lastHealthCheck
+    };
+  }
+
+  public getAvailableProviders(): ProviderType[] {
+    return Array.from(this.providers.keys()).filter(type => {
+      const instance = this.providers.get(type);
+      return instance?.initialized && instance.healthStatus !== 'unhealthy';
+    });
+  }
+
+  private async getHealthyProvider(type: ProviderType): Promise<ProviderInstance> {
+    const instance = this.providers.get(type);
+    
+    if (!instance) {
+      throw new Error(`Provider ${type} not registered`);
+    }
+    
+    if (!instance.initialized) {
+      throw new Error(`Provider ${type} not initialized`);
+    }
+    
+    if (instance.healthStatus === 'unhealthy') {
+      throw new Error(`Provider ${type} is unhealthy`);
+    }
+    
+    return instance;
+  }
+
+  private startHealthChecks(): void {
+    this.healthCheckInterval = setInterval(async () => {
+      for (const [type, instance] of this.providers) {
+        if (instance.initialized) {
+          await this.performHealthCheck(type, instance);
+        }
+      }
+    }, 30000); // Check every 30 seconds
+  }
+
+  private async performHealthCheck(type: ProviderType, instance: ProviderInstance): Promise<void> {
+    try {
+      const isValid = await instance.provider.validateCredentials();
+      instance.lastHealthCheck = new Date();
+      
+      if (isValid) {
+        if (instance.errorCount > 0) {
+          instance.errorCount = Math.max(0, instance.errorCount - 1);
+        }
+        this.updateHealthStatus(instance);
+      } else {
+        instance.errorCount++;
+        this.updateHealthStatus(instance);
+        this.logger.warn(`Health check failed for provider ${type}`);
+      }
+    } catch (error) {
+      instance.errorCount++;
+      this.updateHealthStatus(instance);
+      this.logger.error(`Health check error for provider ${type}:`, error);
+    }
+  }
+
+  private updateHealthStatus(instance: ProviderInstance): void {
+    if (instance.errorCount === 0) {
+      instance.healthStatus = 'healthy';
+    } else if (instance.errorCount < 3) {
+      instance.healthStatus = 'degraded';
+    } else {
+      instance.healthStatus = 'unhealthy';
+    }
+  }
+
+  public destroy(): void {
+    if (this.healthCheckInterval) {
+      clearInterval(this.healthCheckInterval);
+    }
+  }
 }

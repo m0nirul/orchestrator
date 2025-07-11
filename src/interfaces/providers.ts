@@ -1,187 +1,135 @@
-import { CloudProvider, ResourceType, DeploymentConfig, ResourceMetrics, CostData } from '../types/cloud';
-import { ScalingPrediction } from '../types/orchestrator';
-
-/**
- * Base interface for all cloud providers
- */
-export interface ICloudProvider {
-  readonly providerId: string;
-  readonly name: CloudProvider;
-  readonly region: string;
-  
-  // Connection and authentication
-  connect(): Promise<void>;
-  disconnect(): Promise<void>;
-  isConnected(): boolean;
-  
-  // Resource management
-  createResource(type: ResourceType, config: DeploymentConfig): Promise<string>;
-  deleteResource(resourceId: string): Promise<void>;
-  updateResource(resourceId: string, config: Partial<DeploymentConfig>): Promise<void>;
-  listResources(type?: ResourceType): Promise<CloudResource[]>;
-  
-  // Monitoring and metrics
-  getResourceMetrics(resourceId: string): Promise<ResourceMetrics>;
-  getResourceHealth(resourceId: string): Promise<HealthStatus>;
-  
-  // Cost management
-  getCostData(timeRange: TimeRange): Promise<CostData>;
-  estimateCost(config: DeploymentConfig): Promise<number>;
-  
-  // Scaling operations
-  scaleResource(resourceId: string, targetSize: number): Promise<void>;
-  getScalingLimits(resourceId: string): Promise<ScalingLimits>;
+export interface CloudCredentials {
+  [key: string]: string;
 }
 
-/**
- * Extended interface for ML-enabled providers
- */
-export interface IMLEnabledProvider extends ICloudProvider {
-  predictOptimalScaling(resourceId: string, prediction: ScalingPrediction): Promise<ScalingRecommendation>;
-  getPerformanceBaseline(resourceId: string): Promise<PerformanceBaseline>;
-}
-
-/**
- * Interface for cost optimization capabilities
- */
-export interface ICostOptimizedProvider extends ICloudProvider {
-  identifyUnderUtilizedResources(): Promise<ResourceOptimization[]>;
-  suggestCostOptimizations(): Promise<CostOptimization[]>;
-  implementCostOptimization(optimization: CostOptimization): Promise<void>;
-}
-
-/**
- * Cloud resource representation
- */
-export interface CloudResource {
-  id: string;
+export interface DeploymentConfig {
   name: string;
-  type: ResourceType;
-  provider: CloudProvider;
   region: string;
-  status: ResourceStatus;
-  config: DeploymentConfig;
-  createdAt: Date;
-  updatedAt: Date;
-  tags: Record<string, string>;
+  resources: ResourceSpec[];
+  scaling?: ScalingConfig;
+  tags?: { [key: string]: string };
 }
 
-/**
- * Health status enumeration
- */
-export enum HealthStatus {
-  HEALTHY = 'healthy',
-  DEGRADED = 'degraded',
-  UNHEALTHY = 'unhealthy',
-  UNKNOWN = 'unknown'
+export interface ResourceSpec {
+  type: 'compute' | 'storage' | 'network' | 'database';
+  name: string;
+  config: { [key: string]: any };
+  dependencies?: string[];
 }
 
-/**
- * Time range for queries
- */
-export interface TimeRange {
-  start: Date;
-  end: Date;
-}
-
-/**
- * Resource status enumeration
- */
-export enum ResourceStatus {
-  CREATING = 'creating',
-  RUNNING = 'running',
-  STOPPED = 'stopped',
-  DELETING = 'deleting',
-  ERROR = 'error'
-}
-
-/**
- * Scaling limits for resources
- */
-export interface ScalingLimits {
-  minSize: number;
-  maxSize: number;
-  currentSize: number;
+export interface ScalingConfig {
+  minInstances: number;
+  maxInstances: number;
+  targetUtilization: number;
   scaleUpCooldown: number;
   scaleDownCooldown: number;
 }
 
-/**
- * Scaling recommendation from ML predictions
- */
-export interface ScalingRecommendation {
-  resourceId: string;
-  currentSize: number;
-  recommendedSize: number;
-  confidence: number;
-  reasoning: string;
-  estimatedCostImpact: number;
-  implementBy: Date;
+export interface DeploymentResult {
+  success: boolean;
+  deploymentId: string;
+  resources: ResourceInfo[];
+  errors?: CloudError[];
+  metadata?: { [key: string]: any };
 }
 
-/**
- * Performance baseline for resources
- */
-export interface PerformanceBaseline {
-  resourceId: string;
-  averageCpuUtilization: number;
-  averageMemoryUtilization: number;
-  averageNetworkIn: number;
-  averageNetworkOut: number;
-  peakUtilizationTime: string;
-  baselineEstablishedAt: Date;
-}
-
-/**
- * Resource optimization recommendation
- */
-export interface ResourceOptimization {
-  resourceId: string;
-  type: OptimizationType;
-  currentCost: number;
-  projectedSavings: number;
-  description: string;
-  riskLevel: RiskLevel;
-}
-
-/**
- * Cost optimization recommendation
- */
-export interface CostOptimization {
+export interface ResourceInfo {
   id: string;
-  type: OptimizationType;
+  name: string;
+  type: string;
+  status: 'creating' | 'running' | 'stopping' | 'stopped' | 'failed';
+  endpoint?: string;
+  cost?: number;
+  region: string;
+  tags: { [key: string]: string };
+}
+
+export interface CloudError {
+  code: string;
+  message: string;
+  resource?: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  timestamp: Date;
+  recoverable: boolean;
+}
+
+export interface ProviderMetrics {
+  totalResources: number;
+  runningResources: number;
+  totalCost: number;
+  regionDistribution: { [region: string]: number };
+  healthScore: number;
+  lastUpdated: Date;
+}
+
+export interface CloudProvider {
+  readonly name: string;
+  readonly supportedRegions: string[];
+  readonly supportedResourceTypes: string[];
+  
+  initialize(credentials: CloudCredentials): Promise<void>;
+  validateCredentials(): Promise<boolean>;
+  
+  deploy(config: DeploymentConfig): Promise<DeploymentResult>;
+  undeploy(deploymentId: string): Promise<boolean>;
+  
+  getResources(deploymentId?: string): Promise<ResourceInfo[]>;
+  getResourceStatus(resourceId: string): Promise<ResourceInfo | null>;
+  
+  scaleResource(resourceId: string, targetCapacity: number): Promise<boolean>;
+  
+  getCostAnalysis(timeframe: 'daily' | 'weekly' | 'monthly'): Promise<CostAnalysis>;
+  getMetrics(): Promise<ProviderMetrics>;
+  
+  validateConfig(config: DeploymentConfig): Promise<ValidationResult>;
+}
+
+export interface CostAnalysis {
+  totalCost: number;
+  breakdown: CostBreakdown[];
+  trends: CostTrend[];
+  recommendations: CostRecommendation[];
+  period: {
+    start: Date;
+    end: Date;
+  };
+}
+
+export interface CostBreakdown {
+  resource: string;
+  cost: number;
+  percentage: number;
+  category: 'compute' | 'storage' | 'network' | 'other';
+}
+
+export interface CostTrend {
+  date: Date;
+  cost: number;
+  usage: number;
+}
+
+export interface CostRecommendation {
+  type: 'rightsizing' | 'scheduling' | 'reserved_instances' | 'spot_instances';
   description: string;
   potentialSavings: number;
-  implementationEffort: EffortLevel;
-  riskLevel: RiskLevel;
-  affectedResources: string[];
+  impact: 'low' | 'medium' | 'high';
+  effort: 'low' | 'medium' | 'high';
 }
 
-/**
- * Optimization type enumeration
- */
-export enum OptimizationType {
-  RIGHTSIZING = 'rightsizing',
-  SCHEDULING = 'scheduling',
-  RESERVED_INSTANCES = 'reserved_instances',
-  SPOT_INSTANCES = 'spot_instances',
-  STORAGE_OPTIMIZATION = 'storage_optimization'
+export interface ValidationResult {
+  valid: boolean;
+  errors: ValidationError[];
+  warnings: ValidationWarning[];
 }
 
-/**
- * Risk level enumeration
- */
-export enum RiskLevel {
-  LOW = 'low',
-  MEDIUM = 'medium',
-  HIGH = 'high'
+export interface ValidationError {
+  field: string;
+  message: string;
+  code: string;
 }
 
-/**
- * Implementation effort level
- */
-export enum EffortLevel {
-  LOW = 'low',
-  MEDIUM = 'medium',
-  HIGH = 'high'
+export interface ValidationWarning {
+  field: string;
+  message: string;
+  suggestion?: string;
 }
