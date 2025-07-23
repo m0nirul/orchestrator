@@ -1,60 +1,155 @@
-import { OrchestrationConfig, DeploymentRequest, DeploymentResult } from '../types/orchestrator';
-import { CloudProvider } from '../types/cloud';
-import { IProviderManager } from '../interfaces/providers';
 import { ProviderManager } from './provider-manager';
+import { ResourceManager } from './resource-manager';
+import { MLPredictor } from '../ml/predictor';
+import { CostAnalyzer } from '../cost/analyzer';
+import { CloudProviderConfig, ProviderType } from '../types/cloud';
+import { OrchestratorConfig, DeploymentRequest } from '../types/orchestrator';
+import { logger } from '../utils/logger';
 
 export class Orchestrator {
-  private providerManager: IProviderManager;
-  private config: OrchestrationConfig;
+  private providerManager: ProviderManager;
+  private resourceManager: ResourceManager;
+  private mlPredictor: MLPredictor;
+  private costAnalyzer: CostAnalyzer;
+  private isInitialized = false;
+  private initializationPromise?: Promise<void>;
 
-  constructor(config: OrchestrationConfig) {
-    this.config = config;
-    this.providerManager = new ProviderManager(config.providers);
+  constructor(private config: OrchestratorConfig) {
+    this.providerManager = new ProviderManager();
+    this.resourceManager = new ResourceManager(this.providerManager);
+    this.mlPredictor = new MLPredictor();
+    this.costAnalyzer = new CostAnalyzer();
   }
 
-  async deploy(request: DeploymentRequest): Promise<DeploymentResult> {
-    const { target, resources, constraints } = request;
-    
-    // Select optimal provider based on constraints
-    const provider = await this.providerManager.selectOptimalProvider(
-      target.provider || CloudProvider.AUTO,
-      constraints
-    );
+  async initialize(): Promise<void> {
+    // Prevent multiple simultaneous initialization attempts
+    if (this.initializationPromise) {
+      return this.initializationPromise;
+    }
 
-    // Deploy resources using selected provider
-    const deployment = await provider.deploy({
-      region: target.region,
-      resources,
-      metadata: {
-        orchestratorId: this.config.instanceId,
-        deploymentId: this.generateDeploymentId(),
-        timestamp: new Date().toISOString()
+    if (this.isInitialized) {
+      return Promise.resolve();
+    }
+
+    this.initializationPromise = this._initializeInternal();
+    
+    try {
+      await this.initializationPromise;
+      this.isInitialized = true;
+    } catch (error) {
+      this.initializationPromise = undefined;
+      throw error;
+    }
+  }
+
+  private async _initializeInternal(): Promise<void> {
+    try {
+      logger.info('Initializing Orchestrator...');
+      
+      // Initialize ML Predictor first
+      await this.mlPredictor.initialize();
+      logger.info('ML Predictor initialized');
+      
+      // Initialize Cost Analyzer
+      await this.costAnalyzer.initialize();
+      logger.info('Cost Analyzer initialized');
+      
+      // Initialize providers in parallel for better performance
+      const providerInitPromises = this.config.providers.map(async (providerConfig) => {
+        try {
+          await this.providerManager.initializeProvider(providerConfig);
+          logger.info(`Provider ${providerConfig.type} initialized successfully`);
+        } catch (error) {
+          logger.error(`Failed to initialize provider ${providerConfig.type}:`, error);
+          // Don't throw here to allow other providers to initialize
+          // The error will be handled when the provider is actually used
+        }
+      });
+      
+      await Promise.allSettled(providerInitPromises);
+      
+      // Check if at least one provider was initialized successfully
+      const availableProviders = this.providerManager.getAvailableProviderTypes();
+      if (availableProviders.length === 0) {
+        throw new Error('No cloud providers were successfully initialized');
       }
-    });
-
-    return {
-      deploymentId: deployment.id,
-      provider: provider.getType(),
-      region: target.region,
-      status: 'deployed',
-      resources: deployment.resources,
-      metadata: deployment.metadata
-    };
+      
+      logger.info(`Orchestrator initialized with providers: ${availableProviders.join(', ')}`);
+    } catch (error) {
+      logger.error('Failed to initialize Orchestrator:', error);
+      throw error;
+    }
   }
 
-  async scale(deploymentId: string, targetScale: number): Promise<void> {
-    const deployment = await this.getDeployment(deploymentId);
-    const provider = this.providerManager.getProvider(deployment.provider);
+  async deploy(request: DeploymentRequest): Promise<string> {
+    this._ensureInitialized();
     
-    await provider.scale(deploymentId, targetScale);
+    try {
+      logger.info(`Starting deployment: ${request.name}`);
+      
+      // Get cost predictions for optimal provider selection
+      const costPredictions = await this.costAnalyzer.predictCosts(request);
+      
+      // Get ML-based scaling recommendations
+      const scalingRecommendations = await this.mlPredictor.getScalingRecommendations(request);
+      
+      // Deploy using the resource manager
+      const deploymentId = await this.resourceManager.deploy({
+        ...request,
+        costPredictions,
+        scalingRecommendations
+      });
+      
+      logger.info(`Deployment completed successfully: ${deploymentId}`);
+      return deploymentId;
+    } catch (error) {
+      logger.error(`Deployment failed for ${request.name}:`, error);
+      throw new Error(`Deployment failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
   }
 
-  async getDeployment(deploymentId: string): Promise<DeploymentResult> {
-    // Implementation will query provider-specific deployment status
-    throw new Error('Method not implemented');
+  async getDeploymentStatus(deploymentId: string): Promise<any> {
+    this._ensureInitialized();
+    return this.resourceManager.getDeploymentStatus(deploymentId);
   }
 
-  private generateDeploymentId(): string {
-    return `deploy-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  async optimizeCosts(): Promise<void> {
+    this._ensureInitialized();
+    
+    try {
+      logger.info('Starting cost optimization...');
+      await this.costAnalyzer.optimizeCosts();
+      logger.info('Cost optimization completed');
+    } catch (error) {
+      logger.error('Cost optimization failed:', error);
+      throw error;
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    logger.info('Shutting down Orchestrator...');
+    
+    try {
+      await Promise.all([
+        this.providerManager.shutdown(),
+        this.resourceManager.shutdown(),
+        this.mlPredictor.shutdown(),
+        this.costAnalyzer.shutdown()
+      ]);
+      
+      this.isInitialized = false;
+      this.initializationPromise = undefined;
+      
+      logger.info('Orchestrator shutdown complete');
+    } catch (error) {
+      logger.error('Error during Orchestrator shutdown:', error);
+      throw error;
+    }
+  }
+
+  private _ensureInitialized(): void {
+    if (!this.isInitialized) {
+      throw new Error('Orchestrator is not initialized. Call initialize() first.');
+    }
   }
 }
