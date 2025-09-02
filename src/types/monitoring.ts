@@ -1,36 +1,30 @@
-export interface ResourceHealth {
-  id: string;
-  provider: string;
-  region: string;
-  type: string;
-  status: 'healthy' | 'degraded' | 'unhealthy' | 'unknown';
-  lastChecked: Date;
-  uptime: number;
-  responseTime?: number;
+export interface HealthStatus {
+  status: 'healthy' | 'degraded' | 'unhealthy' | 'error';
+  resourceCount: number;
   errorRate?: number;
-  metadata: Record<string, any>;
+  availability?: number;
+  lastCheck?: Date;
 }
 
-export interface HealthCheckConfig {
-  interval: number;
-  timeout: number;
-  retries: number;
-  healthyThreshold: number;
-  unhealthyThreshold: number;
-}
-
-export interface MonitoringMetrics {
-  cpu: number;
-  memory: number;
-  network: {
-    inbound: number;
-    outbound: number;
-  };
-  storage: {
-    used: number;
-    total: number;
-  };
+export interface HealthMetrics {
   timestamp: Date;
+  providerId: string;
+  status: 'healthy' | 'degraded' | 'unhealthy' | 'error';
+  responseTime: number;
+  resourceCount: number;
+  errorRate: number;
+  availability: number;
+}
+
+export interface MonitoringConfig {
+  healthCheckInterval: number;
+  alertThresholds: {
+    errorRate: number;
+    responseTime: number;
+    availability: number;
+  };
+  retentionPeriod: number;
+  maxMetricsBufferSize?: number;
 }
 
 export interface AlertRule {
@@ -40,15 +34,31 @@ export interface AlertRule {
   threshold: number;
   severity: 'low' | 'medium' | 'high' | 'critical';
   enabled: boolean;
-  notificationChannels: string[];
 }
 
-export interface MonitoringEvent {
+export interface MonitoringAlert {
   id: string;
-  resourceId: string;
-  type: 'health_check' | 'metric_threshold' | 'resource_change' | 'alert';
-  severity: 'info' | 'warning' | 'error' | 'critical';
+  ruleId: string;
+  providerId: string;
   message: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
   timestamp: Date;
-  metadata?: Record<string, any>;
+  resolved: boolean;
+  resolvedAt?: Date;
+}
+
+export interface PerformanceMetrics {
+  timestamp: Date;
+  providerId: string;
+  cpuUsage: number;
+  memoryUsage: number;
+  networkIO: {
+    inbound: number;
+    outbound: number;
+  };
+  diskIO: {
+    read: number;
+    write: number;
+  };
+  activeConnections: number;
 }
