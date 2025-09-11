@@ -1,270 +1,198 @@
-import { EventEmitter } from 'events';
-import { CloudProvider, CloudResource, DeploymentConfig } from '../types/cloud';
-import { OrchestratorConfig, ScalingPolicy } from '../types/orchestrator';
-import { ApiResponse, DeploymentResponse, ScalingResponse } from '../types/responses';
-import { OrchestratorError, ErrorCode, ProviderError } from '../types/errors';
+import { CloudProvider, DeploymentConfig, ResourceAllocation } from '../types/cloud';
+import { OrchestratorConfig, OrchestratorState } from '../types/orchestrator';
 import { ProviderManager } from './provider-manager';
 import { ResourceManager } from './resource-manager';
-import { Predictor } from '../ml/predictor';
-import { CostAnalyzer } from '../cost/analyzer';
 import { AutoScaler } from '../scaling/auto-scaler';
+import { CostAnalyzer } from '../cost/analyzer';
 import { HealthMonitor } from '../monitoring/health-monitor';
 import { Logger } from '../utils/logger';
+import { OrchestratorError, ErrorCode } from '../types/errors';
+import { OrchestratorResponse } from '../types/responses';
 
-export class Orchestrator extends EventEmitter {
-  private providerManager: ProviderManager;
-  private resourceManager: ResourceManager;
-  private predictor: Predictor;
-  private costAnalyzer: CostAnalyzer;
-  private autoScaler: AutoScaler;
-  private healthMonitor: HealthMonitor;
-  private logger: Logger;
-  private config: OrchestratorConfig;
+export class Orchestrator {
+  private readonly config: OrchestratorConfig;
+  private readonly providerManager: ProviderManager;
+  private readonly resourceManager: ResourceManager;
+  private readonly autoScaler: AutoScaler;
+  private readonly costAnalyzer: CostAnalyzer;
+  private readonly healthMonitor: HealthMonitor;
+  private readonly logger: Logger;
+  private state: OrchestratorState = 'initializing';
 
   constructor(config: OrchestratorConfig) {
-    super();
     this.config = config;
     this.logger = new Logger('Orchestrator');
-    
     this.providerManager = new ProviderManager(config.providers);
-    this.resourceManager = new ResourceManager();
-    this.predictor = new Predictor(config.ml);
-    this.costAnalyzer = new CostAnalyzer(config.cost);
-    this.autoScaler = new AutoScaler(config.scaling);
-    this.healthMonitor = new HealthMonitor(config.monitoring);
-
-    this.setupEventListeners();
+    this.resourceManager = new ResourceManager(this.providerManager);
+    this.autoScaler = new AutoScaler(config.scaling || {});
+    this.costAnalyzer = new CostAnalyzer(config.costOptimization || {});
+    this.healthMonitor = new HealthMonitor();
   }
 
-  async initialize(): Promise<void> {
+  async initialize(): Promise<OrchestratorResponse<void>> {
     try {
       this.logger.info('Initializing orchestrator...');
-      
+      this.state = 'initializing';
+
       await this.providerManager.initialize();
-      await this.predictor.initialize();
-      await this.costAnalyzer.initialize();
       await this.healthMonitor.start();
       
+      this.state = 'ready';
       this.logger.info('Orchestrator initialized successfully');
-      this.emit('initialized');
+      
+      return {
+        success: true,
+        data: undefined,
+        timestamp: new Date()
+      };
     } catch (error) {
-      this.logger.error('Failed to initialize orchestrator', error);
-      throw new OrchestratorError(
-        'Orchestrator initialization failed',
-        ErrorCode.CONFIGURATION_ERROR,
-        undefined,
-        undefined,
+      this.state = 'error';
+      const orchestratorError = new OrchestratorError(
+        ErrorCode.INITIALIZATION_FAILED,
+        `Failed to initialize orchestrator: ${error instanceof Error ? error.message : 'Unknown error'}`,
         { originalError: error }
+      );
+      
+      this.logger.error('Orchestrator initialization failed', orchestratorError);
+      
+      return {
+        success: false,
+        error: orchestratorError,
+        timestamp: new Date()
+      };
+    }
+  }
+
+  async deploy(config: DeploymentConfig): Promise<OrchestratorResponse<ResourceAllocation[]>> {
+    try {
+      this.validateState();
+      this.logger.info(`Starting deployment: ${config.name}`);
+
+      const allocations = await this.resourceManager.allocateResources(config);
+      
+      // Start monitoring and auto-scaling for the deployment
+      this.healthMonitor.addDeployment(config.name, allocations);
+      await this.autoScaler.enableForDeployment(config.name, allocations);
+      
+      this.logger.info(`Deployment completed: ${config.name}`);
+      
+      return {
+        success: true,
+        data: allocations,
+        timestamp: new Date()
+      };
+    } catch (error) {
+      const orchestratorError = this.handleError(
+        error,
+        ErrorCode.DEPLOYMENT_FAILED,
+        `Deployment failed for ${config.name}`
+      );
+      
+      return {
+        success: false,
+        error: orchestratorError,
+        timestamp: new Date()
+      };
+    }
+  }
+
+  async optimize(): Promise<OrchestratorResponse<void>> {
+    try {
+      this.validateState();
+      this.logger.info('Starting cost optimization...');
+
+      const analysis = await this.costAnalyzer.analyzeCurrentCosts();
+      const recommendations = await this.costAnalyzer.getOptimizationRecommendations(analysis);
+      
+      if (recommendations.length > 0) {
+        await this.resourceManager.applyOptimizations(recommendations);
+        this.logger.info(`Applied ${recommendations.length} cost optimizations`);
+      } else {
+        this.logger.info('No cost optimizations needed');
+      }
+      
+      return {
+        success: true,
+        data: undefined,
+        timestamp: new Date()
+      };
+    } catch (error) {
+      const orchestratorError = this.handleError(
+        error,
+        ErrorCode.OPTIMIZATION_FAILED,
+        'Cost optimization failed'
+      );
+      
+      return {
+        success: false,
+        error: orchestratorError,
+        timestamp: new Date()
+      };
+    }
+  }
+
+  async shutdown(): Promise<OrchestratorResponse<void>> {
+    try {
+      this.logger.info('Shutting down orchestrator...');
+      this.state = 'shutting-down';
+
+      await this.autoScaler.disable();
+      await this.healthMonitor.stop();
+      await this.resourceManager.cleanup();
+      
+      this.state = 'stopped';
+      this.logger.info('Orchestrator shut down successfully');
+      
+      return {
+        success: true,
+        data: undefined,
+        timestamp: new Date()
+      };
+    } catch (error) {
+      const orchestratorError = this.handleError(
+        error,
+        ErrorCode.SHUTDOWN_FAILED,
+        'Orchestrator shutdown failed'
+      );
+      
+      return {
+        success: false,
+        error: orchestratorError,
+        timestamp: new Date()
+      };
+    }
+  }
+
+  getState(): OrchestratorState {
+    return this.state;
+  }
+
+  private validateState(): void {
+    if (this.state !== 'ready') {
+      throw new OrchestratorError(
+        ErrorCode.INVALID_STATE,
+        `Orchestrator is not ready. Current state: ${this.state}`,
+        { currentState: this.state }
       );
     }
   }
 
-  async deploy(config: DeploymentConfig): Promise<ApiResponse<DeploymentResponse>> {
-    try {
-      this.logger.info(`Deploying resource: ${config.name}`);
-      
-      // Validate deployment configuration
-      this.validateDeploymentConfig(config);
-      
-      // Get optimal provider based on requirements and cost
-      const provider = await this.selectOptimalProvider(config);
-      
-      // Deploy resource
-      const resource = await this.providerManager.deploy(provider, config);
-      
-      // Register resource for monitoring
-      await this.resourceManager.register(resource);
-      
-      // Start monitoring
-      await this.healthMonitor.addResource(resource.id);
-      
-      const response: DeploymentResponse = {
-        resourceId: resource.id,
-        status: 'deployed',
-        provider: resource.provider,
-        region: resource.region,
-        endpoint: resource.endpoint,
-        cost: resource.cost,
-        estimatedMonthlyBilling: await this.costAnalyzer.estimateMonthlyBilling(resource)
-      };
-      
-      this.emit('resource:deployed', resource);
-      this.logger.info(`Resource deployed successfully: ${resource.id}`);
-      
-      return {
-        success: true,
-        data: response,
-        metadata: {
-          provider: provider,
-          resourceId: resource.id,
-          timestamp: new Date(),
-          cost: resource.cost
-        }
-      };
-    } catch (error) {
-      this.logger.error('Deployment failed', error);
-      
-      if (error instanceof OrchestratorError) {
-        return {
-          success: false,
-          error: {
-            code: error.code,
-            message: error.message,
-            provider: error.provider,
-            resourceId: error.resourceId,
-            details: error.details,
-            timestamp: new Date()
-          }
-        };
-      }
-      
-      return {
-        success: false,
-        error: {
-          code: ErrorCode.DEPLOYMENT_FAILED,
-          message: 'Deployment failed due to unexpected error',
-          details: { originalError: error instanceof Error ? error.message : String(error) },
-          timestamp: new Date()
-        }
-      };
-    }
-  }
-
-  async scale(resourceId: string, targetCapacity: number): Promise<ApiResponse<ScalingResponse>> {
-    try {
-      const resource = await this.resourceManager.get(resourceId);
-      if (!resource) {
-        throw new OrchestratorError(
-          `Resource not found: ${resourceId}`,
-          ErrorCode.RESOURCE_NOT_FOUND,
-          undefined,
-          resourceId
-        );
-      }
-
-      const previousCapacity = resource.capacity;
-      const scaledResource = await this.providerManager.scale(resource.provider, resourceId, targetCapacity);
-      
-      await this.resourceManager.update(scaledResource);
-      
-      const response: ScalingResponse = {
-        resourceId,
-        previousCapacity,
-        newCapacity: targetCapacity,
-        provider: resource.provider,
-        scalingReason: 'Manual scaling request',
-        estimatedCostImpact: await this.costAnalyzer.calculateScalingCostImpact(
-          resource,
-          targetCapacity
-        )
-      };
-      
-      this.emit('resource:scaled', scaledResource);
-      this.logger.info(`Resource scaled: ${resourceId} from ${previousCapacity} to ${targetCapacity}`);
-      
-      return {
-        success: true,
-        data: response,
-        metadata: {
-          provider: resource.provider,
-          resourceId,
-          timestamp: new Date()
-        }
-      };
-    } catch (error) {
-      this.logger.error('Scaling failed', error);
-      
-      if (error instanceof OrchestratorError) {
-        return {
-          success: false,
-          error: {
-            code: error.code,
-            message: error.message,
-            provider: error.provider,
-            resourceId: error.resourceId,
-            details: error.details,
-            timestamp: new Date()
-          }
-        };
-      }
-      
-      return {
-        success: false,
-        error: {
-          code: ErrorCode.SCALING_FAILED,
-          message: 'Scaling failed due to unexpected error',
-          resourceId,
-          details: { originalError: error instanceof Error ? error.message : String(error) },
-          timestamp: new Date()
-        }
-      };
-    }
-  }
-
-  private validateDeploymentConfig(config: DeploymentConfig): void {
-    if (!config.name?.trim()) {
-      throw new ValidationError('Deployment name is required', 'name', config.name);
+  private handleError(
+    error: unknown,
+    code: ErrorCode,
+    message: string
+  ): OrchestratorError {
+    if (error instanceof OrchestratorError) {
+      return error;
     }
     
-    if (!config.type) {
-      throw new ValidationError('Resource type is required', 'type', config.type);
-    }
+    const orchestratorError = new OrchestratorError(
+      code,
+      `${message}: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      { originalError: error }
+    );
     
-    if (!config.requirements?.cpu || config.requirements.cpu <= 0) {
-      throw new ValidationError('Valid CPU requirement is required', 'requirements.cpu', config.requirements?.cpu);
-    }
-    
-    if (!config.requirements?.memory || config.requirements.memory <= 0) {
-      throw new ValidationError('Valid memory requirement is required', 'requirements.memory', config.requirements?.memory);
-    }
-  }
-
-  private async selectOptimalProvider(config: DeploymentConfig): Promise<CloudProvider> {
-    const availableProviders = this.providerManager.getAvailableProviders();
-    
-    if (config.preferredProvider && availableProviders.includes(config.preferredProvider)) {
-      return config.preferredProvider;
-    }
-    
-    // Use cost analyzer to find the most cost-effective provider
-    const costComparison = await this.costAnalyzer.compareProviders(config, availableProviders);
-    return costComparison.cheapest.provider;
-  }
-
-  private setupEventListeners(): void {
-    this.autoScaler.on('scaling:required', async (event) => {
-      try {
-        await this.scale(event.resourceId, event.targetCapacity);
-      } catch (error) {
-        this.logger.error(`Auto-scaling failed for resource ${event.resourceId}`, error);
-        this.emit('scaling:failed', { resourceId: event.resourceId, error });
-      }
-    });
-
-    this.healthMonitor.on('health:degraded', (event) => {
-      this.logger.warn(`Resource health degraded: ${event.resourceId}`);
-      this.emit('resource:unhealthy', event);
-    });
-
-    this.costAnalyzer.on('cost:anomaly', (event) => {
-      this.logger.warn(`Cost anomaly detected: ${event.resourceId}`);
-      this.emit('cost:anomaly', event);
-    });
-  }
-
-  async shutdown(): Promise<void> {
-    try {
-      this.logger.info('Shutting down orchestrator...');
-      
-      await this.healthMonitor.stop();
-      await this.autoScaler.stop();
-      await this.providerManager.cleanup();
-      
-      this.logger.info('Orchestrator shutdown complete');
-      this.emit('shutdown');
-    } catch (error) {
-      this.logger.error('Error during shutdown', error);
-      throw error;
-    }
+    this.logger.error(message, orchestratorError);
+    return orchestratorError;
   }
 }
