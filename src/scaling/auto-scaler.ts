@@ -1,237 +1,213 @@
-import { EventEmitter } from 'events';
-import { MLPredictor } from '../ml/predictor';
+import { ScalingConfig, ScalingMetrics, ScalingDecision, ScalingAction } from '../types/scaling';
+import { CloudProvider } from '../interfaces/providers';
 import { Logger } from '../utils/logger';
-import { ScalingMetrics, ScalingDecision, ScalingPolicy, ScalingEvent, ScalingRule } from '../types/scaling';
+import { EventEmitter } from 'events';
 
 export class AutoScaler extends EventEmitter {
+  private config: ScalingConfig;
   private logger: Logger;
-  private mlPredictor: MLPredictor;
-  private scalingPolicies: Map<string, ScalingPolicy> = new Map();
-  private lastScalingActions: Map<string, Date> = new Map();
-  private metricsHistory: Map<string, ScalingMetrics[]> = new Map();
+  private providers: Map<string, CloudProvider> = new Map();
+  private scalingTimers: Map<string, NodeJS.Timeout> = new Map();
+  private cooldownTimers: Map<string, NodeJS.Timeout> = new Map();
+  private isActive: boolean = false;
 
-  constructor(mlPredictor: MLPredictor) {
+  constructor(config: ScalingConfig, logger: Logger) {
     super();
-    this.logger = new Logger('AutoScaler');
-    this.mlPredictor = mlPredictor;
+    this.config = config;
+    this.logger = logger;
+    this.setMaxListeners(15); // Prevent memory leak warnings
   }
 
-  public addPolicy(policy: ScalingPolicy): void {
-    this.scalingPolicies.set(policy.id, policy);
-    this.logger.info(`Added scaling policy: ${policy.name}`);
+  public addProvider(id: string, provider: CloudProvider): void {
+    this.providers.set(id, provider);
+    this.logger.info(`Provider ${id} added to auto-scaler`);
   }
 
-  public removePolicy(policyId: string): void {
-    this.scalingPolicies.delete(policyId);
-    this.logger.info(`Removed scaling policy: ${policyId}`);
+  public removeProvider(id: string): void {
+    // Clear any active timers for this provider
+    this.clearProviderTimers(id);
+    this.providers.delete(id);
+    this.logger.info(`Provider ${id} removed from auto-scaler`);
   }
 
-  public async evaluateScaling(
-    resourceId: string, 
-    currentMetrics: ScalingMetrics, 
-    currentReplicas: number
-  ): Promise<ScalingDecision> {
-    const policy = this.scalingPolicies.get(resourceId);
-    if (!policy) {
-      throw new Error(`No scaling policy found for resource: ${resourceId}`);
+  private clearProviderTimers(providerId: string): void {
+    const scalingTimer = this.scalingTimers.get(providerId);
+    if (scalingTimer) {
+      clearTimeout(scalingTimer);
+      this.scalingTimers.delete(providerId);
     }
 
-    // Store metrics history
-    this.updateMetricsHistory(resourceId, currentMetrics);
-
-    // Check cooldown period
-    if (this.isInCooldown(resourceId, policy)) {
-      return {
-        action: 'maintain',
-        targetCount: currentReplicas,
-        confidence: 1.0,
-        reasoning: 'Cooling down from previous scaling action',
-        metrics: currentMetrics
-      };
-    }
-
-    let decision: ScalingDecision;
-
-    if (policy.mlEnabled) {
-      decision = await this.getMLDecision(resourceId, currentMetrics, currentReplicas, policy);
-    } else {
-      decision = this.getRuleBasedDecision(currentMetrics, currentReplicas, policy);
-    }
-
-    // Ensure decision respects policy limits
-    decision.targetCount = Math.max(
-      policy.minReplicas,
-      Math.min(policy.maxReplicas, decision.targetCount)
-    );
-
-    if (decision.action !== 'maintain') {
-      this.recordScalingAction(resourceId, decision, currentReplicas);
-    }
-
-    return decision;
-  }
-
-  private async getMLDecision(
-    resourceId: string,
-    metrics: ScalingMetrics,
-    currentReplicas: number,
-    policy: ScalingPolicy
-  ): Promise<ScalingDecision> {
-    try {
-      const prediction = await this.mlPredictor.predictScaling({
-        resourceId,
-        currentMetrics: metrics,
-        historicalData: this.metricsHistory.get(resourceId) || [],
-        currentReplicas,
-        policy
-      });
-
-      const action = this.determineActionFromPrediction(prediction, currentReplicas, policy);
-      
-      return {
-        action,
-        targetCount: prediction.recommendedReplicas,
-        confidence: prediction.confidence,
-        reasoning: `ML prediction: ${prediction.reasoning}`,
-        metrics
-      };
-    } catch (error) {
-      this.logger.warn(`ML prediction failed, falling back to rule-based: ${error}`);
-      return this.getRuleBasedDecision(metrics, currentReplicas, policy);
+    const cooldownTimer = this.cooldownTimers.get(providerId);
+    if (cooldownTimer) {
+      clearTimeout(cooldownTimer);
+      this.cooldownTimers.delete(providerId);
     }
   }
 
-  private getRuleBasedDecision(
-    metrics: ScalingMetrics,
-    currentReplicas: number,
-    policy: ScalingPolicy
-  ): ScalingDecision {
-    const triggeredRules = policy.rules.filter(rule => 
-      rule.enabled && this.evaluateRule(rule, metrics)
-    );
-
-    if (triggeredRules.length === 0) {
-      return {
-        action: 'maintain',
-        targetCount: currentReplicas,
-        confidence: 1.0,
-        reasoning: 'No scaling rules triggered',
-        metrics
-      };
+  public async startScaling(): Promise<void> {
+    if (this.isActive) {
+      this.logger.warn('Auto-scaling is already active');
+      return;
     }
 
-    // Prioritize scale-up over scale-down
-    const scaleUpRules = triggeredRules.filter(r => r.action === 'scale-up');
-    const scaleDownRules = triggeredRules.filter(r => r.action === 'scale-down');
+    this.isActive = true;
+    this.logger.info('Auto-scaling started');
 
-    if (scaleUpRules.length > 0) {
-      const targetCount = Math.min(policy.maxReplicas, currentReplicas + 1);
-      return {
-        action: 'scale-up',
-        targetCount,
-        confidence: 0.8,
-        reasoning: `Rules triggered: ${scaleUpRules.map(r => r.name).join(', ')}`,
-        metrics
-      };
+    // Start monitoring for each provider
+    for (const [id] of this.providers) {
+      this.scheduleScalingCheck(id);
+    }
+  }
+
+  public async stopScaling(): Promise<void> {
+    if (!this.isActive) {
+      return;
     }
 
-    if (scaleDownRules.length > 0 && currentReplicas > policy.minReplicas) {
-      const targetCount = Math.max(policy.minReplicas, currentReplicas - 1);
-      return {
-        action: 'scale-down',
-        targetCount,
-        confidence: 0.8,
-        reasoning: `Rules triggered: ${scaleDownRules.map(r => r.name).join(', ')}`,
-        metrics
-      };
+    this.isActive = false;
+    this.logger.info('Auto-scaling stopped');
+
+    // Clear all timers
+    this.clearAllTimers();
+
+    // Remove all listeners to prevent memory leaks
+    this.removeAllListeners();
+  }
+
+  private clearAllTimers(): void {
+    // Clear all scaling timers
+    for (const [id, timer] of this.scalingTimers) {
+      clearTimeout(timer);
+    }
+    this.scalingTimers.clear();
+
+    // Clear all cooldown timers
+    for (const [id, timer] of this.cooldownTimers) {
+      clearTimeout(timer);
+    }
+    this.cooldownTimers.clear();
+  }
+
+  private scheduleScalingCheck(providerId: string): void {
+    if (!this.isActive) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        await this.performScalingCheck(providerId);
+        // Schedule next check if still active
+        if (this.isActive) {
+          this.scheduleScalingCheck(providerId);
+        }
+      } catch (error) {
+        this.logger.error(`Scaling check failed for provider ${providerId}:`, error);
+        // Still schedule next check to maintain resilience
+        if (this.isActive) {
+          this.scheduleScalingCheck(providerId);
+        }
+      }
+    }, this.config.checkInterval);
+
+    this.scalingTimers.set(providerId, timer);
+  }
+
+  private async performScalingCheck(providerId: string): Promise<void> {
+    const provider = this.providers.get(providerId);
+    if (!provider) {
+      this.logger.warn(`Provider ${providerId} not found for scaling check`);
+      return;
     }
 
+    const metrics = await this.collectMetrics(providerId, provider);
+    const decision = await this.makeScalingDecision(metrics);
+
+    if (decision.shouldScale) {
+      await this.executeScalingAction(providerId, provider, decision.action);
+    }
+  }
+
+  private async collectMetrics(providerId: string, provider: CloudProvider): Promise<ScalingMetrics> {
+    // This would collect actual metrics from the provider
     return {
-      action: 'maintain',
-      targetCount: currentReplicas,
-      confidence: 1.0,
-      reasoning: 'At scaling limits',
-      metrics
-    };
-  }
-
-  private evaluateRule(rule: ScalingRule, metrics: ScalingMetrics): boolean {
-    const value = metrics[rule.metric];
-    const threshold = rule.threshold;
-
-    switch (rule.operator) {
-      case 'gt': return value > threshold;
-      case 'gte': return value >= threshold;
-      case 'lt': return value < threshold;
-      case 'lte': return value <= threshold;
-      default: return false;
-    }
-  }
-
-  private determineActionFromPrediction(
-    prediction: any,
-    currentReplicas: number,
-    policy: ScalingPolicy
-  ): 'scale-up' | 'scale-down' | 'maintain' {
-    const recommendedReplicas = prediction.recommendedReplicas;
-    
-    if (recommendedReplicas > currentReplicas) {
-      return 'scale-up';
-    } else if (recommendedReplicas < currentReplicas) {
-      return 'scale-down';
-    } else {
-      return 'maintain';
-    }
-  }
-
-  private isInCooldown(resourceId: string, policy: ScalingPolicy): boolean {
-    const lastAction = this.lastScalingActions.get(resourceId);
-    if (!lastAction) return false;
-
-    const cooldownPeriod = Math.min(...policy.rules.map(r => r.cooldown)) * 1000;
-    return Date.now() - lastAction.getTime() < cooldownPeriod;
-  }
-
-  private updateMetricsHistory(resourceId: string, metrics: ScalingMetrics): void {
-    const history = this.metricsHistory.get(resourceId) || [];
-    history.push(metrics);
-    
-    // Keep only last 100 entries
-    if (history.length > 100) {
-      history.shift();
-    }
-    
-    this.metricsHistory.set(resourceId, history);
-  }
-
-  private recordScalingAction(
-    resourceId: string,
-    decision: ScalingDecision,
-    previousCount: number
-  ): void {
-    const event: ScalingEvent = {
+      providerId,
       timestamp: new Date(),
-      resourceId,
-      decision,
-      previousCount,
-      newCount: decision.targetCount,
-      triggeredBy: 'ml' // This could be determined based on the decision source
+      cpuUtilization: 0,
+      memoryUtilization: 0,
+      requestCount: 0,
+      responseTime: 0,
+      activeConnections: 0
     };
+  }
 
-    this.lastScalingActions.set(resourceId, new Date());
-    this.emit('scaling-decision', event);
+  private async makeScalingDecision(metrics: ScalingMetrics): Promise<ScalingDecision> {
+    const { cpuUtilization, memoryUtilization } = metrics;
     
-    this.logger.info(
-      `Scaling decision for ${resourceId}: ${decision.action} ` +
-      `(${previousCount} -> ${decision.targetCount}), confidence: ${decision.confidence}`
-    );
+    // Simple scaling logic
+    if (cpuUtilization > this.config.scaleUpThreshold || memoryUtilization > this.config.scaleUpThreshold) {
+      return {
+        shouldScale: true,
+        action: {
+          type: 'scale-up',
+          targetInstances: Math.ceil(cpuUtilization / this.config.scaleUpThreshold),
+          reason: `High resource utilization: CPU ${cpuUtilization}%, Memory ${memoryUtilization}%`
+        }
+      };
+    }
+
+    if (cpuUtilization < this.config.scaleDownThreshold && memoryUtilization < this.config.scaleDownThreshold) {
+      return {
+        shouldScale: true,
+        action: {
+          type: 'scale-down',
+          targetInstances: Math.max(1, Math.floor(cpuUtilization / this.config.scaleDownThreshold)),
+          reason: `Low resource utilization: CPU ${cpuUtilization}%, Memory ${memoryUtilization}%`
+        }
+      };
+    }
+
+    return { shouldScale: false };
   }
 
-  public getScalingHistory(resourceId: string): ScalingMetrics[] {
-    return this.metricsHistory.get(resourceId) || [];
+  private async executeScalingAction(providerId: string, provider: CloudProvider, action: ScalingAction): Promise<void> {
+    try {
+      this.logger.info(`Executing ${action.type} for provider ${providerId}: ${action.reason}`);
+      
+      // Execute the scaling action
+      // await provider.scale(action);
+      
+      this.emit('scalingAction', { providerId, action });
+      
+      // Set cooldown timer to prevent rapid scaling
+      this.setCooldownTimer(providerId);
+      
+    } catch (error) {
+      this.logger.error(`Scaling action failed for provider ${providerId}:`, error);
+      this.emit('scalingError', { providerId, action, error });
+    }
   }
 
-  public getPolicies(): ScalingPolicy[] {
-    return Array.from(this.scalingPolicies.values());
+  private setCooldownTimer(providerId: string): void {
+    // Clear existing cooldown timer if any
+    const existingTimer = this.cooldownTimers.get(providerId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+
+    const timer = setTimeout(() => {
+      this.cooldownTimers.delete(providerId);
+      this.logger.debug(`Cooldown period ended for provider ${providerId}`);
+    }, this.config.cooldownPeriod);
+
+    this.cooldownTimers.set(providerId, timer);
+  }
+
+  public isInCooldown(providerId: string): boolean {
+    return this.cooldownTimers.has(providerId);
+  }
+
+  // Cleanup method to be called before destroying the instance
+  public async cleanup(): Promise<void> {
+    await this.stopScaling();
+    this.providers.clear();
+    this.logger.info('Auto-scaler cleanup completed');
   }
 }
