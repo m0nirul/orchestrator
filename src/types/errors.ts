@@ -1,246 +1,191 @@
-export type ErrorCode = 
-  | 'DEPLOYMENT_ERROR'
-  | 'PROVIDER_ERROR'
-  | 'SCALING_ERROR'
-  | 'MONITORING_ERROR'
-  | 'COST_ANALYSIS_ERROR'
-  | 'RESOURCE_ERROR'
-  | 'CONFIGURATION_ERROR'
-  | 'VALIDATION_ERROR'
-  | 'ENVIRONMENT_VALIDATION_ERROR'
-  | 'AUTHENTICATION_ERROR'
-  | 'AUTHORIZATION_ERROR'
-  | 'NETWORK_ERROR'
-  | 'TIMEOUT_ERROR'
-  | 'RATE_LIMIT_ERROR'
-  | 'QUOTA_EXCEEDED_ERROR'
-  | 'RESOURCE_NOT_FOUND_ERROR'
-  | 'RESOURCE_CONFLICT_ERROR'
-  | 'ML_PREDICTION_ERROR'
-  | 'DATA_PROCESSING_ERROR'
-  | 'STORAGE_ERROR'
-  | 'UNKNOWN_ERROR';
+/**
+ * Custom error types for the orchestration platform
+ */
 
-export interface ErrorDetails {
-  code: ErrorCode;
-  message: string;
-  timestamp: Date;
-  context?: Record<string, any>;
-  stack?: string;
-  correlationId?: string;
-  retryable?: boolean;
-  severity?: 'low' | 'medium' | 'high' | 'critical';
-}
-
-export class OrchestratorError extends Error {
-  public readonly code: ErrorCode;
-  public readonly timestamp: Date;
-  public readonly context?: Record<string, any>;
-  public readonly correlationId?: string;
-  public readonly retryable: boolean;
-  public readonly severity: 'low' | 'medium' | 'high' | 'critical';
+/**
+ * Base orchestration error class
+ */
+export class OrchestrationError extends Error {
+  public readonly code: string;
+  public readonly details?: Record<string, any>;
+  public readonly timestamp: string;
 
   constructor(
+    code: string,
     message: string,
-    code: ErrorCode,
-    options: {
-      context?: Record<string, any>;
-      cause?: Error;
-      correlationId?: string;
-      retryable?: boolean;
-      severity?: 'low' | 'medium' | 'high' | 'critical';
-    } = {}
+    details?: Record<string, any>
   ) {
     super(message);
-    this.name = 'OrchestratorError';
+    this.name = 'OrchestrationError';
     this.code = code;
-    this.timestamp = new Date();
-    this.context = options.context;
-    this.correlationId = options.correlationId;
-    this.retryable = options.retryable ?? false;
-    this.severity = options.severity ?? 'medium';
+    this.details = details;
+    this.timestamp = new Date().toISOString();
 
-    if (options.cause) {
-      this.stack = `${this.stack}\nCaused by: ${options.cause.stack}`;
-    }
-  }
-
-  toJSON(): ErrorDetails {
-    return {
-      code: this.code,
-      message: this.message,
-      timestamp: this.timestamp,
-      context: this.context,
-      stack: this.stack,
-      correlationId: this.correlationId,
-      retryable: this.retryable,
-      severity: this.severity
-    };
-  }
-
-  static fromJSON(data: ErrorDetails): OrchestratorError {
-    const error = new OrchestratorError(data.message, data.code, {
-      context: data.context,
-      correlationId: data.correlationId,
-      retryable: data.retryable,
-      severity: data.severity
-    });
-    error.stack = data.stack;
-    return error;
-  }
-}
-
-export class ValidationError extends OrchestratorError {
-  constructor(
-    message: string,
-    code: ErrorCode = 'VALIDATION_ERROR',
-    context?: Record<string, any>
-  ) {
-    super(message, code, {
-      context,
-      retryable: false,
-      severity: 'medium'
-    });
-    this.name = 'ValidationError';
-  }
-}
-
-export class DeploymentError extends OrchestratorError {
-  constructor(
-    message: string,
-    context?: Record<string, any>,
-    cause?: Error
-  ) {
-    super(message, 'DEPLOYMENT_ERROR', {
-      context,
-      cause,
-      retryable: true,
-      severity: 'high'
-    });
-    this.name = 'DeploymentError';
-  }
-}
-
-export class ProviderError extends OrchestratorError {
-  constructor(
-    message: string,
-    provider: string,
-    cause?: Error
-  ) {
-    super(message, 'PROVIDER_ERROR', {
-      context: { provider },
-      cause,
-      retryable: true,
-      severity: 'high'
-    });
-    this.name = 'ProviderError';
-  }
-}
-
-export class ScalingError extends OrchestratorError {
-  constructor(
-    message: string,
-    context?: Record<string, any>,
-    cause?: Error
-  ) {
-    super(message, 'SCALING_ERROR', {
-      context,
-      cause,
-      retryable: true,
-      severity: 'medium'
-    });
-    this.name = 'ScalingError';
-  }
-}
-
-export class MonitoringError extends OrchestratorError {
-  constructor(
-    message: string,
-    context?: Record<string, any>,
-    cause?: Error
-  ) {
-    super(message, 'MONITORING_ERROR', {
-      context,
-      cause,
-      retryable: true,
-      severity: 'low'
-    });
-    this.name = 'MonitoringError';
-  }
-}
-
-export class CostAnalysisError extends OrchestratorError {
-  constructor(
-    message: string,
-    context?: Record<string, any>,
-    cause?: Error
-  ) {
-    super(message, 'COST_ANALYSIS_ERROR', {
-      context,
-      cause,
-      retryable: true,
-      severity: 'medium'
-    });
-    this.name = 'CostAnalysisError';
-  }
-}
-
-export class ResourceError extends OrchestratorError {
-  constructor(
-    message: string,
-    resourceId: string,
-    cause?: Error
-  ) {
-    super(message, 'RESOURCE_ERROR', {
-      context: { resourceId },
-      cause,
-      retryable: true,
-      severity: 'high'
-    });
-    this.name = 'ResourceError';
-  }
-}
-
-export class MLPredictionError extends OrchestratorError {
-  constructor(
-    message: string,
-    context?: Record<string, any>,
-    cause?: Error
-  ) {
-    super(message, 'ML_PREDICTION_ERROR', {
-      context,
-      cause,
-      retryable: true,
-      severity: 'medium'
-    });
-    this.name = 'MLPredictionError';
+    // Maintains proper stack trace for where error was thrown
+    Error.captureStackTrace(this, OrchestrationError);
   }
 }
 
 /**
- * Error handler utility functions
+ * Provider-specific error
  */
-export function isRetryableError(error: Error): boolean {
-  if (error instanceof OrchestratorError) {
-    return error.retryable;
+export class ProviderError extends OrchestrationError {
+  public readonly provider: string;
+
+  constructor(
+    provider: string,
+    code: string,
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super(code, message, { provider, ...details });
+    this.name = 'ProviderError';
+    this.provider = provider;
   }
-  return false;
 }
 
-export function getErrorSeverity(error: Error): 'low' | 'medium' | 'high' | 'critical' {
-  if (error instanceof OrchestratorError) {
-    return error.severity;
+/**
+ * Validation error
+ */
+export class ValidationError extends OrchestrationError {
+  public readonly field?: string;
+
+  constructor(
+    field: string | undefined,
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super('VALIDATION_ERROR', message, { field, ...details });
+    this.name = 'ValidationError';
+    this.field = field;
   }
-  return 'medium';
 }
 
-export function createErrorContext(
-  operation: string,
-  additionalContext?: Record<string, any>
-): Record<string, any> {
-  return {
-    operation,
-    timestamp: new Date().toISOString(),
-    ...additionalContext
-  };
+/**
+ * Configuration error
+ */
+export class ConfigurationError extends OrchestrationError {
+  constructor(
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super('CONFIGURATION_ERROR', message, details);
+    this.name = 'ConfigurationError';
+  }
 }
+
+/**
+ * Resource not found error
+ */
+export class ResourceNotFoundError extends OrchestrationError {
+  public readonly resourceType: string;
+  public readonly resourceId: string;
+
+  constructor(
+    resourceType: string,
+    resourceId: string,
+    details?: Record<string, any>
+  ) {
+    super(
+      'RESOURCE_NOT_FOUND',
+      `${resourceType} with ID '${resourceId}' not found`,
+      { resourceType, resourceId, ...details }
+    );
+    this.name = 'ResourceNotFoundError';
+    this.resourceType = resourceType;
+    this.resourceId = resourceId;
+  }
+}
+
+/**
+ * Deployment error
+ */
+export class DeploymentError extends OrchestrationError {
+  public readonly deploymentId: string;
+  public readonly stage: string;
+
+  constructor(
+    deploymentId: string,
+    stage: string,
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super('DEPLOYMENT_ERROR', message, { deploymentId, stage, ...details });
+    this.name = 'DeploymentError';
+    this.deploymentId = deploymentId;
+    this.stage = stage;
+  }
+}
+
+/**
+ * Scaling error
+ */
+export class ScalingError extends OrchestrationError {
+  public readonly resourceId: string;
+  public readonly scalingAction: string;
+
+  constructor(
+    resourceId: string,
+    scalingAction: string,
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super('SCALING_ERROR', message, { resourceId, scalingAction, ...details });
+    this.name = 'ScalingError';
+    this.resourceId = resourceId;
+    this.scalingAction = scalingAction;
+  }
+}
+
+/**
+ * Cost optimization error
+ */
+export class CostOptimizationError extends OrchestrationError {
+  public readonly optimizationType: string;
+
+  constructor(
+    optimizationType: string,
+    message: string,
+    details?: Record<string, any>
+  ) {
+    super('COST_OPTIMIZATION_ERROR', message, { optimizationType, ...details });
+    this.name = 'CostOptimizationError';
+    this.optimizationType = optimizationType;
+  }
+}
+
+/**
+ * Error code constants
+ */
+export const ErrorCodes = {
+  // General errors
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+  VALIDATION_ERROR: 'VALIDATION_ERROR',
+  CONFIGURATION_ERROR: 'CONFIGURATION_ERROR',
+  RESOURCE_NOT_FOUND: 'RESOURCE_NOT_FOUND',
+  UNAUTHORIZED: 'UNAUTHORIZED',
+  FORBIDDEN: 'FORBIDDEN',
+  
+  // Provider errors
+  PROVIDER_ERROR: 'PROVIDER_ERROR',
+  PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
+  PROVIDER_QUOTA_EXCEEDED: 'PROVIDER_QUOTA_EXCEEDED',
+  PROVIDER_AUTHENTICATION_FAILED: 'PROVIDER_AUTHENTICATION_FAILED',
+  
+  // Deployment errors
+  DEPLOYMENT_ERROR: 'DEPLOYMENT_ERROR',
+  DEPLOYMENT_TIMEOUT: 'DEPLOYMENT_TIMEOUT',
+  DEPLOYMENT_ROLLBACK_FAILED: 'DEPLOYMENT_ROLLBACK_FAILED',
+  
+  // Scaling errors
+  SCALING_ERROR: 'SCALING_ERROR',
+  SCALING_LIMIT_REACHED: 'SCALING_LIMIT_REACHED',
+  SCALING_POLICY_VIOLATION: 'SCALING_POLICY_VIOLATION',
+  
+  // Cost optimization errors
+  COST_OPTIMIZATION_ERROR: 'COST_OPTIMIZATION_ERROR',
+  COST_BUDGET_EXCEEDED: 'COST_BUDGET_EXCEEDED',
+  COST_ANALYSIS_FAILED: 'COST_ANALYSIS_FAILED'
+} as const;
+
+export type ErrorCode = typeof ErrorCodes[keyof typeof ErrorCodes];
