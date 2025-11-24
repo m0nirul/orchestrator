@@ -1,16 +1,12 @@
-import { ApiResponse, ErrorResponse, SuccessResponse } from '../types/responses';
-import { OrchestrationError } from '../types/errors';
-import { logger } from './logger';
+import { ApiResponse, ApiError, PaginationMeta } from '../types/responses';
+import { OrchestratorError, ErrorSeverity } from '../types/errors';
+import { Logger } from './logger';
 
-/**
- * Response formatting utilities for consistent API responses
- */
+const logger = new Logger('ResponseFormatter');
+
 export class ResponseFormatter {
-  /**
-   * Format a successful response
-   */
-  static success<T>(data: T, message?: string, meta?: Record<string, any>): SuccessResponse<T> {
-    const response: SuccessResponse<T> = {
+  static success<T>(data: T, message?: string, meta?: Record<string, any>): ApiResponse<T> {
+    const response: ApiResponse<T> = {
       success: true,
       data,
       timestamp: new Date().toISOString()
@@ -27,112 +23,146 @@ export class ResponseFormatter {
     return response;
   }
 
-  /**
-   * Format an error response
-   */
-  static error(
-    error: OrchestrationError | Error,
-    statusCode: number = 500,
-    requestId?: string
-  ): ErrorResponse {
-    const isOrchestrationError = error instanceof OrchestrationError;
+  static error(error: Error | OrchestratorError, correlationId?: string): ApiResponse<null> {
+    const timestamp = new Date().toISOString();
     
-    const response: ErrorResponse = {
-      success: false,
-      error: {
-        code: isOrchestrationError ? error.code : 'INTERNAL_ERROR',
+    if (error instanceof OrchestratorError) {
+      logger.error('API Error', {
+        code: error.code,
         message: error.message,
-        timestamp: new Date().toISOString()
-      },
-      statusCode
-    };
+        severity: error.severity,
+        context: error.context,
+        correlationId
+      });
 
-    if (requestId) {
-      response.requestId = requestId;
+      const apiError: ApiError = {
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        severity: error.severity,
+        retryable: error.retryable,
+        correlationId: correlationId || error.context.correlationId
+      };
+
+      return {
+        success: false,
+        error: apiError,
+        data: null,
+        timestamp
+      };
     }
 
-    if (isOrchestrationError && error.details) {
-      response.error.details = error.details;
-    }
-
-    // Log error for monitoring
-    logger.error('API Error Response', {
-      code: response.error.code,
-      message: response.error.message,
-      statusCode,
-      requestId,
-      stack: error.stack
+    // Handle generic errors
+    logger.error('Unexpected Error', {
+      message: error.message,
+      stack: error.stack,
+      correlationId
     });
 
-    return response;
+    const apiError: ApiError = {
+      code: 'INTERNAL_ERROR',
+      message: 'An unexpected error occurred',
+      severity: ErrorSeverity.HIGH,
+      retryable: false,
+      correlationId
+    };
+
+    return {
+      success: false,
+      error: apiError,
+      data: null,
+      timestamp
+    };
   }
 
-  /**
-   * Format validation error response
-   */
-  static validationError(
-    errors: string[],
-    requestId?: string
-  ): ErrorResponse {
-    return this.error(
-      new OrchestrationError(
-        'VALIDATION_ERROR',
-        'Request validation failed',
-        { validationErrors: errors }
-      ),
-      400,
-      requestId
-    );
-  }
-
-  /**
-   * Format paginated response
-   */
   static paginated<T>(
     data: T[],
-    total: number,
     page: number,
     limit: number,
+    total: number,
     message?: string
-  ): SuccessResponse<T[]> {
+  ): ApiResponse<T[]> {
     const totalPages = Math.ceil(total / limit);
     const hasNext = page < totalPages;
     const hasPrev = page > 1;
 
-    return this.success(data, message, {
-      pagination: {
-        total,
-        page,
-        limit,
-        totalPages,
-        hasNext,
-        hasPrev
+    const pagination: PaginationMeta = {
+      page,
+      limit,
+      total,
+      totalPages,
+      hasNext,
+      hasPrev
+    };
+
+    return {
+      success: true,
+      data,
+      timestamp: new Date().toISOString(),
+      message,
+      meta: {
+        pagination
       }
+    };
+  }
+
+  static created<T>(data: T, message?: string): ApiResponse<T> {
+    return this.success(data, message || 'Resource created successfully', {
+      status: 'created'
     });
   }
-}
 
-/**
- * HTTP status code constants
- */
-export const HttpStatus = {
-  OK: 200,
-  CREATED: 201,
-  ACCEPTED: 202,
-  NO_CONTENT: 204,
-  BAD_REQUEST: 400,
-  UNAUTHORIZED: 401,
-  FORBIDDEN: 403,
-  NOT_FOUND: 404,
-  CONFLICT: 409,
-  UNPROCESSABLE_ENTITY: 422,
-  INTERNAL_SERVER_ERROR: 500,
-  SERVICE_UNAVAILABLE: 503
-} as const;
+  static updated<T>(data: T, message?: string): ApiResponse<T> {
+    return this.success(data, message || 'Resource updated successfully', {
+      status: 'updated'
+    });
+  }
 
-/**
- * Request ID generator
- */
-export function generateRequestId(): string {
-  return `req_${Date.now()}_${Math.random().toString(36).substring(2)}`;
+  static deleted(message?: string): ApiResponse<null> {
+    return {
+      success: true,
+      data: null,
+      message: message || 'Resource deleted successfully',
+      timestamp: new Date().toISOString(),
+      meta: {
+        status: 'deleted'
+      }
+    };
+  }
+
+  static accepted<T>(data?: T, message?: string): ApiResponse<T | null> {
+    return {
+      success: true,
+      data: data || null,
+      message: message || 'Request accepted for processing',
+      timestamp: new Date().toISOString(),
+      meta: {
+        status: 'accepted'
+      }
+    };
+  }
+
+  static noContent(): ApiResponse<null> {
+    return {
+      success: true,
+      data: null,
+      timestamp: new Date().toISOString(),
+      meta: {
+        status: 'no_content'
+      }
+    };
+  }
+
+  static validateAndFormatError(error: unknown, operation: string, correlationId?: string): ApiResponse<null> {
+    if (error instanceof Error) {
+      return this.error(error, correlationId);
+    }
+
+    // Handle non-Error objects
+    const genericError = new Error(
+      typeof error === 'string' ? error : `Unknown error in ${operation}`
+    );
+    
+    return this.error(genericError, correlationId);
+  }
 }

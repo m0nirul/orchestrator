@@ -1,268 +1,147 @@
-import { CloudProvider, DeploymentConfig, ResourceConfig } from '../types/cloud';
-import { ScalingConfig } from '../types/scaling';
-import { MonitoringConfig } from '../types/monitoring';
+import { CloudProvider, DeploymentConfig, ScalingConfig, ResourceConfig } from '../types/orchestrator';
 import { ValidationError } from '../types/errors';
 
-/**
- * Validates cloud provider type
- */
-export function validateCloudProvider(provider: unknown): provider is CloudProvider {
-  return typeof provider === 'string' && 
-    ['aws', 'azure', 'gcp'].includes(provider);
+export interface ValidationResult {
+  isValid: boolean;
+  errors: string[];
 }
 
-/**
- * Validates deployment configuration
- */
-export function validateDeploymentConfig(config: unknown): config is DeploymentConfig {
-  if (!config || typeof config !== 'object') {
-    return false;
-  }
+export class InputValidator {
+  static validateDeploymentConfig(config: DeploymentConfig): ValidationResult {
+    const errors: string[] = [];
 
-  const deploymentConfig = config as DeploymentConfig;
-  
-  return (
-    typeof deploymentConfig.name === 'string' &&
-    deploymentConfig.name.length > 0 &&
-    validateCloudProvider(deploymentConfig.provider) &&
-    typeof deploymentConfig.region === 'string' &&
-    deploymentConfig.region.length > 0 &&
-    Array.isArray(deploymentConfig.resources) &&
-    deploymentConfig.resources.every(validateResourceConfig)
-  );
-}
-
-/**
- * Validates resource configuration
- */
-export function validateResourceConfig(config: unknown): config is ResourceConfig {
-  if (!config || typeof config !== 'object') {
-    return false;
-  }
-
-  const resourceConfig = config as ResourceConfig;
-  
-  return (
-    typeof resourceConfig.type === 'string' &&
-    resourceConfig.type.length > 0 &&
-    typeof resourceConfig.name === 'string' &&
-    resourceConfig.name.length > 0 &&
-    typeof resourceConfig.config === 'object' &&
-    resourceConfig.config !== null
-  );
-}
-
-/**
- * Validates scaling configuration
- */
-export function validateScalingConfig(config: unknown): config is ScalingConfig {
-  if (!config || typeof config !== 'object') {
-    return false;
-  }
-
-  const scalingConfig = config as ScalingConfig;
-  
-  return (
-    typeof scalingConfig.enabled === 'boolean' &&
-    typeof scalingConfig.minReplicas === 'number' &&
-    scalingConfig.minReplicas >= 0 &&
-    typeof scalingConfig.maxReplicas === 'number' &&
-    scalingConfig.maxReplicas > scalingConfig.minReplicas &&
-    typeof scalingConfig.targetCPUUtilization === 'number' &&
-    scalingConfig.targetCPUUtilization > 0 &&
-    scalingConfig.targetCPUUtilization <= 100
-  );
-}
-
-/**
- * Validates monitoring configuration
- */
-export function validateMonitoringConfig(config: unknown): config is MonitoringConfig {
-  if (!config || typeof config !== 'object') {
-    return false;
-  }
-
-  const monitoringConfig = config as MonitoringConfig;
-  
-  return (
-    typeof monitoringConfig.enabled === 'boolean' &&
-    typeof monitoringConfig.interval === 'number' &&
-    monitoringConfig.interval > 0 &&
-    Array.isArray(monitoringConfig.metrics) &&
-    monitoringConfig.metrics.every(metric => typeof metric === 'string')
-  );
-}
-
-/**
- * Validates required environment variables
- */
-export function validateEnvironmentVariables(required: string[]): void {
-  const missing = required.filter(envVar => !process.env[envVar]);
-  
-  if (missing.length > 0) {
-    throw new ValidationError(
-      `Missing required environment variables: ${missing.join(', ')}`,
-      'ENVIRONMENT_VALIDATION_ERROR'
-    );
-  }
-}
-
-/**
- * Validates string input with optional constraints
- */
-export function validateString(
-  value: unknown, 
-  fieldName: string,
-  options: {
-    required?: boolean;
-    minLength?: number;
-    maxLength?: number;
-    pattern?: RegExp;
-  } = {}
-): string {
-  const { required = true, minLength = 0, maxLength = Infinity, pattern } = options;
-
-  if (value === null || value === undefined) {
-    if (required) {
-      throw new ValidationError(`${fieldName} is required`, 'VALIDATION_ERROR');
+    if (!config.name || config.name.trim().length === 0) {
+      errors.push('Deployment name is required');
     }
-    return '';
-  }
 
-  if (typeof value !== 'string') {
-    throw new ValidationError(`${fieldName} must be a string`, 'VALIDATION_ERROR');
-  }
-
-  if (value.length < minLength) {
-    throw new ValidationError(
-      `${fieldName} must be at least ${minLength} characters long`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  if (value.length > maxLength) {
-    throw new ValidationError(
-      `${fieldName} must not exceed ${maxLength} characters`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  if (pattern && !pattern.test(value)) {
-    throw new ValidationError(
-      `${fieldName} does not match required format`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  return value;
-}
-
-/**
- * Validates number input with optional constraints
- */
-export function validateNumber(
-  value: unknown,
-  fieldName: string,
-  options: {
-    required?: boolean;
-    min?: number;
-    max?: number;
-    integer?: boolean;
-  } = {}
-): number {
-  const { required = true, min = -Infinity, max = Infinity, integer = false } = options;
-
-  if (value === null || value === undefined) {
-    if (required) {
-      throw new ValidationError(`${fieldName} is required`, 'VALIDATION_ERROR');
+    if (config.name && !/^[a-zA-Z0-9-_]+$/.test(config.name)) {
+      errors.push('Deployment name can only contain alphanumeric characters, hyphens, and underscores');
     }
-    return 0;
-  }
 
-  if (typeof value !== 'number' || isNaN(value)) {
-    throw new ValidationError(`${fieldName} must be a valid number`, 'VALIDATION_ERROR');
-  }
-
-  if (integer && !Number.isInteger(value)) {
-    throw new ValidationError(`${fieldName} must be an integer`, 'VALIDATION_ERROR');
-  }
-
-  if (value < min) {
-    throw new ValidationError(
-      `${fieldName} must be at least ${min}`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  if (value > max) {
-    throw new ValidationError(
-      `${fieldName} must not exceed ${max}`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  return value;
-}
-
-/**
- * Sanitizes string input by removing potentially dangerous characters
- */
-export function sanitizeString(input: string): string {
-  return input
-    .replace(/[<>"'&]/g, '') // Remove potential XSS characters
-    .trim(); // Remove leading/trailing whitespace
-}
-
-/**
- * Validates array input with optional constraints
- */
-export function validateArray<T>(
-  value: unknown,
-  fieldName: string,
-  validator: (item: unknown) => item is T,
-  options: {
-    required?: boolean;
-    minLength?: number;
-    maxLength?: number;
-  } = {}
-): T[] {
-  const { required = true, minLength = 0, maxLength = Infinity } = options;
-
-  if (value === null || value === undefined) {
-    if (required) {
-      throw new ValidationError(`${fieldName} is required`, 'VALIDATION_ERROR');
+    if (!config.providers || config.providers.length === 0) {
+      errors.push('At least one provider must be specified');
     }
-    return [];
-  }
 
-  if (!Array.isArray(value)) {
-    throw new ValidationError(`${fieldName} must be an array`, 'VALIDATION_ERROR');
-  }
-
-  if (value.length < minLength) {
-    throw new ValidationError(
-      `${fieldName} must contain at least ${minLength} items`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  if (value.length > maxLength) {
-    throw new ValidationError(
-      `${fieldName} must not contain more than ${maxLength} items`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  const validatedItems: T[] = [];
-  for (let i = 0; i < value.length; i++) {
-    if (!validator(value[i])) {
-      throw new ValidationError(
-        `${fieldName}[${i}] is invalid`,
-        'VALIDATION_ERROR'
-      );
+    if (config.providers) {
+      const validProviders = Object.values(CloudProvider);
+      config.providers.forEach((provider, index) => {
+        if (!validProviders.includes(provider)) {
+          errors.push(`Invalid provider at index ${index}: ${provider}`);
+        }
+      });
     }
-    validatedItems.push(value[i] as T);
+
+    if (!config.resources || config.resources.length === 0) {
+      errors.push('At least one resource must be specified');
+    }
+
+    if (config.resources) {
+      config.resources.forEach((resource, index) => {
+        const resourceErrors = this.validateResourceConfig(resource);
+        if (!resourceErrors.isValid) {
+          errors.push(...resourceErrors.errors.map(err => `Resource ${index}: ${err}`));
+        }
+      });
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors
+    };
   }
 
-  return validatedItems;
+  static validateResourceConfig(config: ResourceConfig): ValidationResult {
+    const errors: string[] = [];
+
+    if (!config.type || config.type.trim().length === 0) {
+      errors.push('Resource type is required');
+    }
+
+    if (!config.name || config.name.trim().length === 0) {
+      errors.push('Resource name is required');
+    }
+
+    if (config.cpu !== undefined && (config.cpu <= 0 || config.cpu > 128)) {
+      errors.push('CPU must be between 0 and 128 cores');
+    }
+
+    if (config.memory !== undefined && (config.memory <= 0 || config.memory > 1024)) {
+      errors.push('Memory must be between 0 and 1024 GB');
+    }
+
+    if (config.storage !== undefined && (config.storage < 0 || config.storage > 10240)) {
+      errors.push('Storage must be between 0 and 10240 GB');
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors
+    };
+  }
+
+  static validateScalingConfig(config: ScalingConfig): ValidationResult {
+    const errors: string[] = [];
+
+    if (config.minInstances !== undefined && config.minInstances < 0) {
+      errors.push('Minimum instances cannot be negative');
+    }
+
+    if (config.maxInstances !== undefined && config.maxInstances < 1) {
+      errors.push('Maximum instances must be at least 1');
+    }
+
+    if (config.minInstances !== undefined && config.maxInstances !== undefined && 
+        config.minInstances > config.maxInstances) {
+      errors.push('Minimum instances cannot be greater than maximum instances');
+    }
+
+    if (config.targetUtilization !== undefined && 
+        (config.targetUtilization <= 0 || config.targetUtilization > 100)) {
+      errors.push('Target utilization must be between 0 and 100');
+    }
+
+    if (config.scaleUpCooldown !== undefined && config.scaleUpCooldown < 0) {
+      errors.push('Scale up cooldown cannot be negative');
+    }
+
+    if (config.scaleDownCooldown !== undefined && config.scaleDownCooldown < 0) {
+      errors.push('Scale down cooldown cannot be negative');
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors
+    };
+  }
+
+  static validateEmail(email: string): boolean {
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return emailRegex.test(email);
+  }
+
+  static validateUrl(url: string): boolean {
+    try {
+      new URL(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  static validatePort(port: number): boolean {
+    return port >= 1 && port <= 65535;
+  }
+
+  static sanitizeString(input: string): string {
+    return input.replace(/[<>"'&]/g, (match) => {
+      const entities: { [key: string]: string } = {
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#x27;',
+        '&': '&amp;'
+      };
+      return entities[match];
+    });
+  }
 }
