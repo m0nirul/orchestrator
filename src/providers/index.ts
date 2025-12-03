@@ -1,22 +1,48 @@
-import { CloudProvider } from '../interfaces/providers';
-import { CloudConfig } from '../types/cloud';
 import { AWSProvider } from './aws/aws-provider';
 import { AzureProvider } from './azure/azure-provider';
 import { GCPProvider } from './gcp/gcp-provider';
+import { CloudProvider } from '../interfaces/providers';
+import { CloudProviderType } from '../types/cloud';
 
-export function createProvider(config: CloudConfig): CloudProvider {
-  switch (config.provider) {
-    case 'aws':
-      return new AWSProvider(config);
-    case 'azure':
-      return new AzureProvider(config);
-    case 'gcp':
-      return new GCPProvider(config);
-    default:
-      throw new Error(`Unsupported cloud provider: ${config.provider}`);
+// Provider registry
+const providerRegistry = new Map<CloudProviderType, new () => CloudProvider>([
+  ['aws', AWSProvider],
+  ['azure', AzureProvider],
+  ['gcp', GCPProvider]
+]);
+
+/**
+ * Factory function to create provider instances
+ */
+export function createProvider(type: CloudProviderType): CloudProvider {
+  const ProviderClass = providerRegistry.get(type);
+  if (!ProviderClass) {
+    throw new Error(`Unsupported provider type: ${type}`);
   }
+  return new ProviderClass();
 }
 
-export { AWSProvider } from './aws/aws-provider';
-export { AzureProvider } from './azure/azure-provider';
-export { GCPProvider } from './gcp/gcp-provider';
+/**
+ * Get all available provider types
+ */
+export function getAvailableProviders(): CloudProviderType[] {
+  return Array.from(providerRegistry.keys());
+}
+
+/**
+ * Check if a provider type is supported
+ */
+export function isProviderSupported(type: string): type is CloudProviderType {
+  return providerRegistry.has(type as CloudProviderType);
+}
+
+// Named exports
+export {
+  AWSProvider,
+  AzureProvider,
+  GCPProvider
+};
+
+// Type exports
+export type { CloudProvider } from '../interfaces/providers';
+export type { CloudProviderType } from '../types/cloud';

@@ -1,133 +1,172 @@
-import { CloudProvider, ProviderType, ProviderConfig } from '../types/cloud';
-import { AWSProvider } from '../providers/aws/aws-provider';
-import { AzureProvider } from '../providers/azure/azure-provider';
-import { GCPProvider } from '../providers/gcp/gcp-provider';
-import { Logger } from '../utils/logger';
-import { OrchestratorError, ErrorCode } from '../types/errors';
+import { CloudProvider } from '../interfaces/providers';
+import { CloudProviderType, CloudResource } from '../types/cloud';
+import { createProvider, isProviderSupported } from '../providers';
+import { logger } from '../utils/logger';
+import { validateConfig } from '../utils/validation';
+
+export interface ProviderConfig {
+  type: CloudProviderType;
+  credentials: Record<string, any>;
+  region?: string;
+  enabled: boolean;
+}
 
 export class ProviderManager {
-  private readonly providers: Map<ProviderType, CloudProvider> = new Map();
-  private readonly logger: Logger;
-  private initialized = false;
+  private providers: Map<CloudProviderType, CloudProvider> = new Map();
+  private configs: Map<CloudProviderType, ProviderConfig> = new Map();
 
-  constructor(private readonly configs: Record<ProviderType, ProviderConfig>) {
-    this.logger = new Logger('ProviderManager');
+  /**
+   * Initialize provider manager with configurations
+   */
+  async initialize(providerConfigs: ProviderConfig[]): Promise<void> {
+    logger.info('Initializing provider manager', { providerCount: providerConfigs.length });
+
+    for (const config of providerConfigs) {
+      if (!config.enabled) {
+        logger.debug('Skipping disabled provider', { type: config.type });
+        continue;
+      }
+
+      await this.addProvider(config);
+    }
+
+    logger.info('Provider manager initialized', { 
+      activeProviders: Array.from(this.providers.keys()) 
+    });
   }
 
-  async initialize(): Promise<void> {
+  /**
+   * Add a new cloud provider
+   */
+  async addProvider(config: ProviderConfig): Promise<void> {
     try {
-      this.logger.info('Initializing cloud providers...');
+      if (!isProviderSupported(config.type)) {
+        throw new Error(`Unsupported provider type: ${config.type}`);
+      }
 
-      const initPromises = Object.entries(this.configs).map(async ([type, config]) => {
-        const providerType = type as ProviderType;
-        const provider = this.createProvider(providerType, config);
-        
-        await provider.initialize();
-        this.providers.set(providerType, provider);
-        
-        this.logger.info(`Initialized ${providerType} provider`);
+      validateConfig(config, {
+        type: 'required',
+        credentials: 'required',
+        enabled: 'boolean'
       });
 
-      await Promise.all(initPromises);
-      this.initialized = true;
-      this.logger.info(`Initialized ${this.providers.size} cloud providers`);
+      const provider = createProvider(config.type);
+      await provider.initialize(config.credentials);
+      
+      this.providers.set(config.type, provider);
+      this.configs.set(config.type, config);
+
+      logger.info('Provider added successfully', { type: config.type });
     } catch (error) {
-      this.logger.error('Failed to initialize providers', error);
-      throw new OrchestratorError(
-        ErrorCode.PROVIDER_INITIALIZATION_FAILED,
-        `Provider initialization failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        { originalError: error }
-      );
+      logger.error('Failed to add provider', { 
+        type: config.type, 
+        error: error instanceof Error ? error.message : 'Unknown error' 
+      });
+      throw error;
     }
   }
 
-  getProvider(type: ProviderType): CloudProvider {
-    this.validateInitialized();
-    
-    const provider = this.providers.get(type);
-    if (!provider) {
-      throw new OrchestratorError(
-        ErrorCode.PROVIDER_NOT_FOUND,
-        `Provider ${type} not found or not initialized`,
-        { providerType: type, availableProviders: Array.from(this.providers.keys()) }
-      );
-    }
-    
-    return provider;
+  /**
+   * Get a specific provider instance
+   */
+  getProvider(type: CloudProviderType): CloudProvider | undefined {
+    return this.providers.get(type);
   }
 
+  /**
+   * Get all active providers
+   */
   getAllProviders(): CloudProvider[] {
-    this.validateInitialized();
     return Array.from(this.providers.values());
   }
 
-  getAvailableProviderTypes(): ProviderType[] {
+  /**
+   * Get active provider types
+   */
+  getActiveProviderTypes(): CloudProviderType[] {
     return Array.from(this.providers.keys());
   }
 
-  hasProvider(type: ProviderType): boolean {
+  /**
+   * Remove a provider
+   */
+  async removeProvider(type: CloudProviderType): Promise<void> {
+    const provider = this.providers.get(type);
+    if (provider) {
+      await provider.cleanup();
+      this.providers.delete(type);
+      this.configs.delete(type);
+      logger.info('Provider removed', { type });
+    }
+  }
+
+  /**
+   * Execute operation across all providers
+   */
+  async executeAcrossProviders<T>(
+    operation: (provider: CloudProvider, type: CloudProviderType) => Promise<T>
+  ): Promise<Map<CloudProviderType, T | Error>> {
+    const results = new Map<CloudProviderType, T | Error>();
+    
+    const promises = Array.from(this.providers.entries()).map(async ([type, provider]) => {
+      try {
+        const result = await operation(provider, type);
+        results.set(type, result);
+      } catch (error) {
+        results.set(type, error instanceof Error ? error : new Error('Unknown error'));
+      }
+    });
+
+    await Promise.allSettled(promises);
+    return results;
+  }
+
+  /**
+   * Get provider configuration
+   */
+  getProviderConfig(type: CloudProviderType): ProviderConfig | undefined {
+    return this.configs.get(type);
+  }
+
+  /**
+   * Check if provider is available
+   */
+  isProviderAvailable(type: CloudProviderType): boolean {
     return this.providers.has(type);
   }
 
-  async validateProviderHealth(): Promise<Record<ProviderType, boolean>> {
-    this.validateInitialized();
+  /**
+   * Get provider health status
+   */
+  async getProviderHealth(): Promise<Map<CloudProviderType, boolean>> {
+    const healthStatus = new Map<CloudProviderType, boolean>();
     
-    const healthChecks = Array.from(this.providers.entries()).map(async ([type, provider]) => {
+    for (const [type, provider] of this.providers) {
       try {
-        await provider.validateConnection?.();
-        return [type, true] as const;
-      } catch (error) {
-        this.logger.warn(`Provider ${type} health check failed`, error);
-        return [type, false] as const;
+        await provider.validateCredentials();
+        healthStatus.set(type, true);
+      } catch {
+        healthStatus.set(type, false);
       }
-    });
-
-    const results = await Promise.all(healthChecks);
-    return Object.fromEntries(results) as Record<ProviderType, boolean>;
-  }
-
-  private createProvider(type: ProviderType, config: ProviderConfig): CloudProvider {
-    switch (type) {
-      case 'aws':
-        return new AWSProvider(config);
-      case 'azure':
-        return new AzureProvider(config);
-      case 'gcp':
-        return new GCPProvider(config);
-      default:
-        throw new OrchestratorError(
-          ErrorCode.UNSUPPORTED_PROVIDER,
-          `Unsupported provider type: ${type}`,
-          { providerType: type }
-        );
     }
+
+    return healthStatus;
   }
 
-  private validateInitialized(): void {
-    if (!this.initialized) {
-      throw new OrchestratorError(
-        ErrorCode.PROVIDER_NOT_INITIALIZED,
-        'Provider manager has not been initialized',
-        { initialized: this.initialized }
-      );
-    }
-  }
-
+  /**
+   * Cleanup all providers
+   */
   async cleanup(): Promise<void> {
-    this.logger.info('Cleaning up providers...');
-    
-    const cleanupPromises = Array.from(this.providers.values()).map(async (provider) => {
-      try {
-        await provider.cleanup?.();
-      } catch (error) {
-        this.logger.warn('Provider cleanup failed', error);
-      }
-    });
+    const cleanupPromises = Array.from(this.providers.values()).map(provider => 
+      provider.cleanup().catch(error => 
+        logger.error('Provider cleanup error', { error: error.message })
+      )
+    );
 
     await Promise.allSettled(cleanupPromises);
     this.providers.clear();
-    this.initialized = false;
+    this.configs.clear();
     
-    this.logger.info('Provider cleanup completed');
+    logger.info('Provider manager cleaned up');
   }
 }
